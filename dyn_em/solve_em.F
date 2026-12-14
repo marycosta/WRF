@@ -53,6 +53,11 @@ SUBROUTINE solve_em ( grid , config_flags  &
 ! Model layer modules
    USE module_model_constants
    USE module_small_step_em
+#ifdef WRF_HIP
+   USE module_gpu_state, ONLY : gpu_region_begin, gpu_region_end, gpu_pin_r, gpu_host_sync_all, gpu_forget_r, gpu_site, gpu_keep_r, gpu_unkeep_all, gpu_host_wrote_r, gpu_drop_r, gpu_persist_r, gpu_fresh_r, gpu_upload_r, &
+       gpu_region_end_defer, gpu_defer_diag, wrf_gpu_mode, GPU_RESIDENT, GPU_OFF, gpu_host_read_r
+   USE module_em, ONLY : update_th_phy_m_t0
+#endif
    USE module_em
    USE module_big_step_utilities_em
    USE module_bc
@@ -98,7 +103,7 @@ SUBROUTINE solve_em ( grid , config_flags  &
 
    ! Local data
 
-   INTEGER                         :: k_start , k_end, its, ite, jts, jte
+   INTEGER                         :: k_start , k_end, its, ite, jts, jte, gpu_nofresh_st, gpu_mode_save
    INTEGER                         :: ids , ide , jds , jde , kds , kde , &
                                       ims , ime , jms , jme , kms , kme , &
                                       ips , ipe , jps , jpe , kps , kpe
@@ -487,6 +492,17 @@ SUBROUTINE solve_em ( grid , config_flags  &
    ENDIF
 
 ! setting bdy tendencies to zero for DFI if constant_bc = true
+#ifdef WRF_HIP
+   ! After a deferred region end (previous step) moist is still device-dirty: this pre-region
+   ! block reads moist(P_QV) on the host (initialize_moist_old) and would flush every
+   ! deferred mirror through the out-of-region set_physical_bc3d dispatcher. Download moist
+   ! only and run the block on the host (moist_old has no mirror yet; it is uploaded below).
+   gpu_mode_save = wrf_gpu_mode
+   IF ( gpu_defer_diag ) THEN
+     CALL gpu_host_read_r(moist(ims,kms,jms,P_QV), (ime-ims+1)*(kme-kms+1)*(jme-jms+1))
+     wrf_gpu_mode = GPU_OFF
+   END IF
+#endif
 
      !$OMP PARALLEL DO   &
      !$OMP PRIVATE ( ij )
@@ -553,6 +569,9 @@ SUBROUTINE solve_em ( grid , config_flags  &
                                k_start    , k_end                             )
      END DO
      !$OMP END PARALLEL DO
+#ifdef WRF_HIP
+   wrf_gpu_mode = gpu_mode_save
+#endif
 
 !**********************************************************************
 !
@@ -580,6 +599,124 @@ SUBROUTINE solve_em ( grid , config_flags  &
 !</DESCRIPTION>
 !**********************************************************************
 
+#ifdef WRF_HIP
+   ! The whole RK step is a residency region (no-op unless WRF_GPU_MODE=resident). Routines not
+   ! yet ported run through generated host-fallback dispatchers; the physics drivers, which take
+   ! the whole grid, are preceded by a full host sync. The 4D species arrays are pinned so that
+   ! per-species slices map into one device mirror.
+   CALL gpu_region_begin
+   CALL gpu_pin_r(moist, SIZE(grid%moist), 'moist')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_bxs, SIZE(grid%moist_bxs), 'moist_bxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_bxe, SIZE(grid%moist_bxe), 'moist_bxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_bys, SIZE(grid%moist_bys), 'moist_bys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_bye, SIZE(grid%moist_bye), 'moist_bye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_btxs, SIZE(grid%moist_btxs), 'moist_btxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_btxe, SIZE(grid%moist_btxe), 'moist_btxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_btys, SIZE(grid%moist_btys), 'moist_btys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_btye, SIZE(grid%moist_btye), 'moist_btye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar, SIZE(grid%scalar), 'scalar')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_bxs, SIZE(grid%scalar_bxs), 'scalar_bxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_bxe, SIZE(grid%scalar_bxe), 'scalar_bxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_bys, SIZE(grid%scalar_bys), 'scalar_bys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_bye, SIZE(grid%scalar_bye), 'scalar_bye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_btxs, SIZE(grid%scalar_btxs), 'scalar_btxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_btxe, SIZE(grid%scalar_btxe), 'scalar_btxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_btys, SIZE(grid%scalar_btys), 'scalar_btys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(scalar_btye, SIZE(grid%scalar_btye), 'scalar_btye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer, SIZE(grid%tracer), 'tracer')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_bxs, SIZE(grid%tracer_bxs), 'tracer_bxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_bxe, SIZE(grid%tracer_bxe), 'tracer_bxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_bys, SIZE(grid%tracer_bys), 'tracer_bys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_bye, SIZE(grid%tracer_bye), 'tracer_bye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_btxs, SIZE(grid%tracer_btxs), 'tracer_btxs')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_btxe, SIZE(grid%tracer_btxe), 'tracer_btxe')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_btys, SIZE(grid%tracer_btys), 'tracer_btys')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(tracer_btye, SIZE(grid%tracer_btye), 'tracer_btye')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(chem, SIZE(grid%chem), 'chem')  ! real allocation: (1,1,1,1) if unused
+   CALL gpu_pin_r(moist_tend, SIZE(moist_tend), 'moist_tend')
+   CALL gpu_pin_r(moist_old, SIZE(moist_old), 'moist_old')
+   CALL gpu_pin_r(scalar_tend, SIZE(scalar_tend), 'scalar_tend')
+   CALL gpu_pin_r(scalar_old, SIZE(scalar_old), 'scalar_old')
+   CALL gpu_pin_r(tracer_tend, SIZE(tracer_tend), 'tracer_tend')
+   CALL gpu_pin_r(tracer_old, SIZE(tracer_old), 'tracer_old')
+   CALL gpu_pin_r(chem_tend, SIZE(chem_tend), 'chem_tend')
+   CALL gpu_pin_r(chem_old, SIZE(chem_old), 'chem_old')
+   ! grid arrays mirrored in earlier steps stay device-valid across steps (host copies are
+   ! still refreshed at flushes); input_wrf invalidates them (WRF_GPU_KEEP_CHECK=1 verifies)
+#include "gpu_persist_grid.inc"
+   ! devonly: dynamics-only grid arrays that host code reads only through dispatchers, halos
+   ! (host_read) and output_wrf (gpu_download_all): flushes skip their D2H.
+   ! Validate with WRF_GPU_DEVONLY_POISON=1; disable with WRF_GPU_NO_DEVONLY=1.
+   CALL gpu_persist_r(grid%xkmv, SIZE(grid%xkmv), 2)
+   CALL gpu_persist_r(grid%xkmh, SIZE(grid%xkmh), 2)
+   CALL gpu_persist_r(grid%xkhv, SIZE(grid%xkhv), 2)
+   CALL gpu_persist_r(grid%xkhh, SIZE(grid%xkhh), 2)
+   CALL gpu_persist_r(grid%div, SIZE(grid%div), 2)
+   CALL gpu_persist_r(grid%defor11, SIZE(grid%defor11), 2)
+   CALL gpu_persist_r(grid%defor12, SIZE(grid%defor12), 2)
+   CALL gpu_persist_r(grid%defor13, SIZE(grid%defor13), 2)
+   CALL gpu_persist_r(grid%defor22, SIZE(grid%defor22), 2)
+   CALL gpu_persist_r(grid%defor23, SIZE(grid%defor23), 2)
+   CALL gpu_persist_r(grid%defor33, SIZE(grid%defor33), 2)
+   CALL gpu_persist_r(grid%bn2, SIZE(grid%bn2), 2)
+   CALL gpu_persist_r(grid%zx, SIZE(grid%zx), 2)
+   CALL gpu_persist_r(grid%rdz, SIZE(grid%rdz), 2)
+   CALL gpu_persist_r(grid%rdzw, SIZE(grid%rdzw), 2)
+   CALL gpu_persist_r(grid%ru, SIZE(grid%ru), 2)
+   CALL gpu_persist_r(grid%rv, SIZE(grid%rv), 2)
+   CALL gpu_persist_r(grid%rw, SIZE(grid%rw), 2)
+   CALL gpu_persist_r(grid%ww, SIZE(grid%ww), 2)
+   ! solve_em automatics: host content undefined here, so their device mirrors start valid
+   ! without an upload (WRF_GPU_KEEP_CHECK=2 uploads instead and catches unreported host writes).
+   ! moist_old(:,:,:,P_QV) alone was set on the host above (initialize_moist_old).
+   CALL gpu_fresh_r(ru_tendf, SIZE(ru_tendf), 'ru_tendf')
+   CALL gpu_fresh_r(rv_tendf, SIZE(rv_tendf), 'rv_tendf')
+   CALL gpu_fresh_r(rw_tendf, SIZE(rw_tendf), 'rw_tendf')
+   CALL gpu_fresh_r(ph_tendf, SIZE(ph_tendf), 'ph_tendf')
+   CALL gpu_fresh_r(t_tendf, SIZE(t_tendf), 't_tendf')
+   CALL gpu_fresh_r(mu_tendf, SIZE(mu_tendf), 'mu_tendf')
+   CALL gpu_fresh_r(rw_tend, SIZE(rw_tend), 'rw_tend')
+   CALL gpu_fresh_r(ph_tend, SIZE(ph_tend), 'ph_tend')
+   CALL gpu_fresh_r(t_tend, SIZE(t_tend), 't_tend')
+   CALL gpu_fresh_r(mu_tend, SIZE(mu_tend), 'mu_tend')
+   CALL gpu_fresh_r(ww1, SIZE(ww1), 'ww1')
+   CALL gpu_fresh_r(wwe, SIZE(wwe), 'wwe')
+   CALL gpu_fresh_r(wwi, SIZE(wwi), 'wwi')
+   CALL gpu_fresh_r(wwp, SIZE(wwp), 'wwp')
+   CALL gpu_fresh_r(w_save, SIZE(w_save), 'w_save')
+   CALL gpu_fresh_r(ph_save, SIZE(ph_save), 'ph_save')
+   CALL gpu_fresh_r(t_2save, SIZE(t_2save), 't_2save')
+   CALL gpu_fresh_r(muave, SIZE(muave), 'muave')
+   CALL gpu_fresh_r(mu_save, SIZE(mu_save), 'mu_save')
+   CALL gpu_fresh_r(tke_tend, SIZE(tke_tend), 'tke_tend')
+   CALL gpu_fresh_r(advect_tend, SIZE(advect_tend), 'advect_tend')
+   CALL gpu_fresh_r(alpha, SIZE(alpha), 'alpha')
+   CALL gpu_fresh_r(a, SIZE(a), 'a')
+   CALL gpu_fresh_r(gamma, SIZE(gamma), 'gamma')
+   CALL gpu_fresh_r(c2a, SIZE(c2a), 'c2a')
+   CALL gpu_fresh_r(phm, SIZE(phm), 'phm')
+   CALL gpu_fresh_r(cqu, SIZE(cqu), 'cqu')
+   CALL gpu_fresh_r(cqv, SIZE(cqv), 'cqv')
+   CALL gpu_fresh_r(cqw, SIZE(cqw), 'cqw')
+   CALL gpu_fresh_r(h_tendency, SIZE(h_tendency), 'h_tendency')
+   CALL gpu_fresh_r(z_tendency, SIZE(z_tendency), 'z_tendency')
+   CALL gpu_fresh_r(moist_tend, SIZE(moist_tend), 'moist_tend')
+   CALL gpu_fresh_r(moist_old, SIZE(moist_old), 'moist_old')
+   CALL gpu_fresh_r(scalar_tend, SIZE(scalar_tend), 'scalar_tend')
+   CALL gpu_fresh_r(scalar_old, SIZE(scalar_old), 'scalar_old')
+   CALL gpu_fresh_r(tracer_tend, SIZE(tracer_tend), 'tracer_tend')
+   CALL gpu_fresh_r(tracer_old, SIZE(tracer_old), 'tracer_old')
+   CALL gpu_fresh_r(chem_tend, SIZE(chem_tend), 'chem_tend')
+   CALL gpu_fresh_r(chem_old, SIZE(chem_old), 'chem_old')
+   CALL gpu_upload_r(moist_old(ims,kms,jms,P_QV), (ime-ims+1)*(kme-kms+1)*(jme-jms+1))
+   ! phy_prep outputs (overwritten by the GPU phy_prep in part1 before any kernel reads them)
+   CALL get_environment_variable('WRF_GPU_NO_PHYFRESH', status=gpu_nofresh_st)
+   IF ( gpu_nofresh_st /= 0 ) THEN
+     CALL gpu_fresh_r(th_phy, SIZE(th_phy), 'th_phy') ; CALL gpu_fresh_r(pi_phy, SIZE(pi_phy), 'pi_phy')
+     CALL gpu_fresh_r(p_phy, SIZE(p_phy), 'p_phy') ; CALL gpu_fresh_r(p8w, SIZE(p8w), 'p8w')
+     CALL gpu_fresh_r(t8w, SIZE(t8w), 't8w') ; CALL gpu_fresh_r(dz8w, SIZE(dz8w), 'dz8w')
+   END IF
+#endif
    Runge_Kutta_loop:  DO rk_step = 1, rk_order
 
    !  Set the step size and number of small timesteps for
@@ -809,6 +946,109 @@ BENCH_START(calc_p_rho_tim)
 
        IF (coupler_on) CALL cpl_settime( curr_secs2 )
 
+#ifdef WRF_HIP
+       ! dynamics state that part1/part2 host code does not write (checked: WRF_GPU_KEEP_CHECK=1)
+       ! stays device-valid across the physics flushes
+       CALL gpu_keep_r(grid%u_1, SIZE(grid%u_1))
+       CALL gpu_keep_r(grid%u_2, SIZE(grid%u_2))
+       CALL gpu_keep_r(grid%v_1, SIZE(grid%v_1))
+       CALL gpu_keep_r(grid%v_2, SIZE(grid%v_2))
+       CALL gpu_keep_r(grid%w_1, SIZE(grid%w_1))
+       CALL gpu_keep_r(grid%w_2, SIZE(grid%w_2))
+       CALL gpu_keep_r(grid%t_1, SIZE(grid%t_1))
+       CALL gpu_keep_r(grid%t_2, SIZE(grid%t_2))
+       CALL gpu_keep_r(grid%ph_1, SIZE(grid%ph_1))
+       CALL gpu_keep_r(grid%ph_2, SIZE(grid%ph_2))
+       CALL gpu_keep_r(grid%mu_1, SIZE(grid%mu_1))
+       CALL gpu_keep_r(grid%mu_2, SIZE(grid%mu_2))
+       CALL gpu_keep_r(grid%mut, SIZE(grid%mut))
+       CALL gpu_keep_r(grid%muu, SIZE(grid%muu))
+       CALL gpu_keep_r(grid%muv, SIZE(grid%muv))
+       CALL gpu_keep_r(grid%mub, SIZE(grid%mub))
+       CALL gpu_keep_r(grid%p, SIZE(grid%p))
+       CALL gpu_keep_r(grid%pb, SIZE(grid%pb))
+       CALL gpu_keep_r(grid%al, SIZE(grid%al))
+       CALL gpu_keep_r(grid%alb, SIZE(grid%alb))
+       CALL gpu_keep_r(grid%alt, SIZE(grid%alt))
+       CALL gpu_keep_r(grid%php, SIZE(grid%php))
+       CALL gpu_keep_r(grid%phb, SIZE(grid%phb))
+       CALL gpu_keep_r(grid%ww, SIZE(grid%ww))
+       CALL gpu_keep_r(grid%ru, SIZE(grid%ru))
+       CALL gpu_keep_r(grid%rv, SIZE(grid%rv))
+       CALL gpu_keep_r(grid%rw, SIZE(grid%rw))
+       CALL gpu_keep_r(grid%z, SIZE(grid%z))
+       CALL gpu_keep_r(grid%zx, SIZE(grid%zx))
+       CALL gpu_keep_r(grid%zy, SIZE(grid%zy))
+       CALL gpu_keep_r(grid%rdz, SIZE(grid%rdz))
+       CALL gpu_keep_r(grid%rdzw, SIZE(grid%rdzw))
+       CALL gpu_keep_r(grid%msfux, SIZE(grid%msfux))
+       CALL gpu_keep_r(grid%msfuy, SIZE(grid%msfuy))
+       CALL gpu_keep_r(grid%msfvx, SIZE(grid%msfvx))
+       CALL gpu_keep_r(grid%msfvy, SIZE(grid%msfvy))
+       CALL gpu_keep_r(grid%msfvx_inv, SIZE(grid%msfvx_inv))
+       CALL gpu_keep_r(grid%msftx, SIZE(grid%msftx))
+       CALL gpu_keep_r(grid%msfty, SIZE(grid%msfty))
+       CALL gpu_keep_r(grid%ht, SIZE(grid%ht))
+       CALL gpu_keep_r(grid%t_init, SIZE(grid%t_init))
+       CALL gpu_keep_r(grid%h_diabatic, SIZE(grid%h_diabatic))
+       CALL gpu_keep_r(moist, SIZE(grid%moist))
+       CALL gpu_keep_r(moist_old, SIZE(moist_old))
+       CALL gpu_keep_r(cqu, SIZE(cqu)) ; CALL gpu_keep_r(cqv, SIZE(cqv)) ; CALL gpu_keep_r(cqw, SIZE(cqw))
+       ! solve_em automatics (fresh above): physics host glue does not write them
+       CALL gpu_keep_r(ru_tendf, SIZE(ru_tendf))
+       CALL gpu_keep_r(rv_tendf, SIZE(rv_tendf))
+       CALL gpu_keep_r(rw_tendf, SIZE(rw_tendf))
+       CALL gpu_keep_r(ph_tendf, SIZE(ph_tendf))
+       CALL gpu_keep_r(t_tendf, SIZE(t_tendf))
+       CALL gpu_keep_r(mu_tendf, SIZE(mu_tendf))
+       CALL gpu_keep_r(rw_tend, SIZE(rw_tend))
+       CALL gpu_keep_r(ph_tend, SIZE(ph_tend))
+       CALL gpu_keep_r(t_tend, SIZE(t_tend))
+       CALL gpu_keep_r(mu_tend, SIZE(mu_tend))
+       CALL gpu_keep_r(ww1, SIZE(ww1))
+       CALL gpu_keep_r(wwe, SIZE(wwe))
+       CALL gpu_keep_r(wwi, SIZE(wwi))
+       CALL gpu_keep_r(wwp, SIZE(wwp))
+       CALL gpu_keep_r(w_save, SIZE(w_save))
+       CALL gpu_keep_r(ph_save, SIZE(ph_save))
+       CALL gpu_keep_r(t_2save, SIZE(t_2save))
+       CALL gpu_keep_r(muave, SIZE(muave))
+       CALL gpu_keep_r(mu_save, SIZE(mu_save))
+       CALL gpu_keep_r(tke_tend, SIZE(tke_tend))
+       CALL gpu_keep_r(advect_tend, SIZE(advect_tend))
+       CALL gpu_keep_r(alpha, SIZE(alpha))
+       CALL gpu_keep_r(a, SIZE(a))
+       CALL gpu_keep_r(gamma, SIZE(gamma))
+       CALL gpu_keep_r(c2a, SIZE(c2a))
+       CALL gpu_keep_r(phm, SIZE(phm))
+       CALL gpu_keep_r(h_tendency, SIZE(h_tendency))
+       CALL gpu_keep_r(z_tendency, SIZE(z_tendency))
+       CALL gpu_keep_r(moist_tend, SIZE(moist_tend))
+       CALL gpu_keep_r(scalar_tend, SIZE(scalar_tend))
+       CALL gpu_keep_r(scalar_old, SIZE(scalar_old))
+       CALL gpu_keep_r(tracer_tend, SIZE(tracer_tend))
+       CALL gpu_keep_r(tracer_old, SIZE(tracer_old))
+       CALL gpu_keep_r(chem_tend, SIZE(chem_tend))
+       CALL gpu_keep_r(chem_old, SIZE(chem_old))
+       ! physics drivers below may touch any field; not needed after a deferred region end
+       ! (supported physics set: driver glue runs on the device)
+       BLOCK
+         INTEGER :: ln, st
+         CHARACTER(LEN=8) :: ev
+         CALL get_environment_variable('WRF_GPU_PRE_PART1_SYNC', ev, ln, st)
+         ! deferred: the RRTMG host column preparation (radiation steps) reads grid state
+         ! (moist, t, p...) on the host; other steps need no sync
+         IF ( .NOT. gpu_defer_diag .OR. st == 0 .OR. &
+              ( (config_flags%ra_lw_physics > 0 .OR. config_flags%ra_sw_physics > 0) .AND. &
+                ( grid%itimestep == 1 .OR. grid%radt == 0. .OR. grid%stepra <= 1 .OR. &
+                  config_flags%use_adaptive_time_step .OR. &
+                  MOD(grid%itimestep, MAX(grid%stepra,1)) == 1 + grid%ra_call_offset ) ) ) &
+           CALL gpu_host_sync_all('pre_part1')
+       END BLOCK
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
        CALL first_rk_step_part1 (    grid, config_flags         &
                              , moist , moist_tend               &
                              , chem  , chem_tend                &
@@ -840,6 +1080,9 @@ BENCH_START(calc_p_rho_tim)
                              , restart_flag=restart_flag        &
                              , feedback_is_ready=feedback_is_ready    &
                             )
+#ifdef WRF_HIP
+      CALL wrf_toc('first_rk_step_part1')
+#endif
 
 #ifdef DM_PARALLEL
        IF ( config_flags%bl_pbl_physics == MYNNPBLSCHEME ) THEN
@@ -847,6 +1090,12 @@ BENCH_START(calc_p_rho_tim)
        ENDIF
 #endif
 
+#ifdef WRF_HIP
+     CALL gpu_site('part2')
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
        CALL first_rk_step_part2 (    grid, config_flags         &
                              , moist , moist_old , moist_tend   &
                              , chem  , chem_tend                &
@@ -874,15 +1123,27 @@ BENCH_START(calc_p_rho_tim)
                              , ipsy, ipey, jpsy, jpey, kpsy, kpey    &
                              , k_start , k_end                  &
                             )
+#ifdef WRF_HIP
+      CALL wrf_toc('first_rk_step_part2')
+#endif
+#ifdef WRF_HIP
+       CALL gpu_unkeep_all
+#endif
 
      END IF rk_step_is_one
 
+#ifdef WRF_HIP
+     CALL gpu_site('rk_tend')
+#endif
 BENCH_START(rk_tend_tim)
      !$OMP PARALLEL DO   &
      !$OMP PRIVATE ( ij )
      DO ij = 1 , grid%num_tiles
 
        CALL wrf_debug ( 200 , ' call rk_tendency' )
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
        CALL rk_tendency ( config_flags, rk_step                                                                &
                          ,grid%ru_tend, grid%rv_tend, rw_tend, ph_tend, t_tend                                 &
                          ,ru_tendf, rv_tendf, rw_tendf, ph_tendf, t_tendf                                      &
@@ -912,6 +1173,9 @@ BENCH_START(rk_tend_tim)
                          ,grid%j_start(ij), grid%j_end(ij)                                                     &
                          ,k_start, k_end                                                                       &
                          ,max_vert_cfl_tmp(ij), max_horiz_cfl_tmp(ij)                                         )
+#ifdef WRF_HIP
+      CALL wrf_toc('rk_tendency')
+#endif
      END DO
      !$OMP END PARALLEL DO
 BENCH_END(rk_tend_tim)
@@ -1078,6 +1342,13 @@ BENCH_END(relax_bdy_dry_tim)
 !</pre>
 !</DESCRIPTION>
 
+#ifdef WRF_HIP
+     ! acoustic part of the RK step resident on the GPU (no-op unless WRF_GPU_MODE=resident)
+     CALL gpu_region_begin
+#endif
+#ifdef WRF_HIP
+     CALL gpu_site('small_step')
+#endif
 BENCH_START(small_step_prep_tim)
      !$OMP PARALLEL DO   &
      !$OMP PRIVATE ( ij )
@@ -1805,6 +2076,9 @@ BENCH_START(small_step_finish_tim)
        END IF
 
 BENCH_END(small_step_finish_tim)
+#ifdef WRF_HIP
+     CALL gpu_region_end
+#endif
 
      END DO
      !$OMP END PARALLEL DO
@@ -3613,6 +3887,11 @@ BENCH_END(bc_end_tim)
 !**********************************************************
 
    END DO Runge_Kutta_loop
+#ifdef WRF_HIP
+   ! the residency region continues through the time-split microphysics and the
+   ! end-of-step boundary code; it ends before after_all_rk_steps (host diagnostics)
+   CALL gpu_site('micro')
+#endif
 !  grid%dmudt=grid%mu_2 - grid%mu_1
 
 #if ( WRFPLUS != 1 )
@@ -3850,6 +4129,9 @@ BENCH_END(moist_physics_prep_tim)
      CALL wrf_debug ( 200 , ' call microphysics_driver' )
 
      grid%sr = 0.
+#ifdef WRF_HIP
+     CALL gpu_host_wrote_r(grid%sr, SIZE(grid%sr))
+#endif
      specified_bdy = config_flags%specified .OR. config_flags%nested
      channel_bdy = config_flags%specified .AND. config_flags%periodic_x
 
@@ -3878,6 +4160,9 @@ BENCH_START(micro_driver_tim)
 #endif
 
 
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
      CALL microphysics_driver(                                            &
       &         DT=dtm             ,DX=grid%dx              ,DY=grid%dy   &
       &        ,DZ8W=dz8w          ,F_ICE_PHY=grid%f_ice_phy              &
@@ -4148,6 +4433,9 @@ BENCH_START(micro_driver_tim)
       &        ,lpos=grid%lpos,lneg=grid%lneg,lneu=grid%lneu             &
       &        ,lpi2d=grid%lpi2d,lpi3d=grid%lpi3d                        &
 	)
+#ifdef WRF_HIP
+      CALL wrf_toc('microphysics_driver')
+#endif
 
                                                                           
 BENCH_END(micro_driver_tim)
@@ -4256,9 +4544,6 @@ BENCH_START(moist_phys_end_tim)
                                      moist(ims,kms,jms,P_QC),grid%qc_diabatic,   &
                                      grid%th_phy_m_t0,                           &
                                      config_flags,                               &
-#if ( WRF_DFI_RADAR == 1 )
-                                     grid%dfi_tten_rad,grid%dfi_stage,           &
-#endif
                                      ids, ide, jds, jde, kds, kde,               &
                                      ims, ime, jms, jme, kms, kme,               &
                                      its, ite, jts, jte,                         &
@@ -4948,6 +5233,97 @@ BENCH_END(bc_2d_tim)
 !  after w, after filtering, we have data ready to use.
 !-----------------------------------------------------------
 
+#ifdef WRF_HIP
+  ! solve_em automatics die at return and nobody reads them after this point: drop their
+  ! mirrors without downloading (saves the region_end D2H of dead data). th_phy, pi_phy,
+  ! p_phy, p8w, t8w, dz8w are read by after_all_rk_steps and are flushed normally.
+  CALL gpu_drop_r(ru_tendf, SIZE(ru_tendf))
+  CALL gpu_drop_r(rv_tendf, SIZE(rv_tendf))
+  CALL gpu_drop_r(ww1, SIZE(ww1))
+  CALL gpu_drop_r(wwe, SIZE(wwe))
+  CALL gpu_drop_r(wwi, SIZE(wwi))
+  CALL gpu_drop_r(wwp, SIZE(wwp))
+  CALL gpu_drop_r(rw_tend, SIZE(rw_tend))
+  CALL gpu_drop_r(rw_tendf, SIZE(rw_tendf))
+  CALL gpu_drop_r(w_save, SIZE(w_save))
+  CALL gpu_drop_r(ph_tend, SIZE(ph_tend))
+  CALL gpu_drop_r(ph_tendf, SIZE(ph_tendf))
+  CALL gpu_drop_r(ph_save, SIZE(ph_save))
+  CALL gpu_drop_r(t_tend, SIZE(t_tend))
+  CALL gpu_drop_r(t_tendf, SIZE(t_tendf))
+  CALL gpu_drop_r(t_2save, SIZE(t_2save))
+  CALL gpu_drop_r(muave, SIZE(muave))
+  CALL gpu_drop_r(mu_save, SIZE(mu_save))
+  CALL gpu_drop_r(mu_tend, SIZE(mu_tend))
+  CALL gpu_drop_r(mu_tendf, SIZE(mu_tendf))
+  CALL gpu_drop_r(tke_tend, SIZE(tke_tend))
+  CALL gpu_drop_r(advect_tend, SIZE(advect_tend))
+  CALL gpu_drop_r(alpha, SIZE(alpha))
+  CALL gpu_drop_r(a, SIZE(a))
+  CALL gpu_drop_r(gamma, SIZE(gamma))
+  CALL gpu_drop_r(c2a, SIZE(c2a))
+  CALL gpu_drop_r(phm, SIZE(phm))
+  CALL gpu_drop_r(cqu, SIZE(cqu))
+  CALL gpu_drop_r(cqv, SIZE(cqv))
+  CALL gpu_drop_r(cqw, SIZE(cqw))
+  CALL gpu_drop_r(pm1, SIZE(pm1))
+  CALL gpu_drop_r(psim, SIZE(psim))
+  CALL gpu_drop_r(psih, SIZE(psih))
+  CALL gpu_drop_r(gz1oz0, SIZE(gz1oz0))
+  CALL gpu_drop_r(chklowq, SIZE(chklowq))
+  CALL gpu_drop_r(ht_loc, SIZE(ht_loc))
+  CALL gpu_drop_r(hol, SIZE(hol))
+  CALL gpu_drop_r(moist_tend, SIZE(moist_tend))
+  CALL gpu_drop_r(moist_old, SIZE(moist_old))
+  CALL gpu_drop_r(dfi_moist_tend, SIZE(dfi_moist_tend))
+  CALL gpu_drop_r(dfi_moist_old, SIZE(dfi_moist_old))
+  CALL gpu_drop_r(scalar_tend, SIZE(scalar_tend))
+  CALL gpu_drop_r(scalar_old, SIZE(scalar_old))
+  CALL gpu_drop_r(dfi_scalar_tend, SIZE(dfi_scalar_tend))
+  CALL gpu_drop_r(dfi_scalar_old, SIZE(dfi_scalar_old))
+  CALL gpu_drop_r(tracer_tend, SIZE(tracer_tend))
+  CALL gpu_drop_r(tracer_old, SIZE(tracer_old))
+  CALL gpu_drop_r(chem_tend, SIZE(chem_tend))
+  CALL gpu_drop_r(chem_old, SIZE(chem_old))
+  CALL gpu_drop_r(h_tendency, SIZE(h_tendency))
+  CALL gpu_drop_r(z_tendency, SIZE(z_tendency))
+  CALL gpu_site('rk_end')
+  ! Deferred region end (supported physics/diagnostics set only; WRF_GPU_NO_REND_DEFER=1 disables):
+  ! after_all_rk_steps then only needs th_phy_m_t0 (update_phys_fields, done here on the
+  ! device), so persistent grid arrays stay device-dirty across the step boundary (no D2H);
+  ! output_wrf downloads them (gpu_download_all), input_wrf invalidates (downloads first),
+  ! halos pack from the device. The pre_part1 full sync is skipped in this mode too.
+  gpu_defer_diag = .FALSE.
+  IF ( wrf_gpu_mode == GPU_RESIDENT ) THEN
+    BLOCK
+      INTEGER :: ln, st
+      CHARACTER(LEN=8) :: ev
+      CALL get_environment_variable('WRF_GPU_NO_REND_DEFER', ev, ln, st)
+      IF ( st /= 0 .AND. &
+           ANY(config_flags%ra_lw_physics == (/0,4/)) .AND. ANY(config_flags%ra_sw_physics == (/0,4/)) .AND. &
+           ANY(config_flags%sf_sfclay_physics == (/0,1/)) .AND. ANY(config_flags%sf_surface_physics == (/0,2/)) .AND. &
+           ANY(config_flags%bl_pbl_physics == (/0,1/)) .AND. config_flags%cu_physics == 0 .AND. &
+           ANY(config_flags%mp_physics == (/0,6/)) .AND. config_flags%acc_phy_tend == 0 .AND. &
+           config_flags%diag_nwp2 == 0 .AND. config_flags%lightning_option == 0 .AND. &
+           config_flags%hailcast_opt == 0 .AND. config_flags%nwp_diagnostics == 0 .AND. &
+           config_flags%output_diagnostics == 0 .AND. config_flags%p_lev_diags == 0 .AND. &
+           config_flags%z_lev_diags == 0 .AND. config_flags%afwa_diag_opt == 0 .AND. &
+           config_flags%mean_diag == 0 .AND. config_flags%diurnal_diag == 0 .AND. &
+           config_flags%solar_diagnostics == 0 .AND. config_flags%bucket_mm <= 0. .AND. &
+           config_flags%bucket_j <= 0. .AND. config_flags%prec_acc_dt <= 0. .AND. &
+           config_flags%diag_print == 0 .AND. grid%ntsloc_domain <= 0 ) gpu_defer_diag = .TRUE.
+    END BLOCK
+  END IF
+  IF ( gpu_defer_diag ) THEN
+    CALL update_th_phy_m_t0 ( config_flags%use_theta_m, grid%th_phy_m_t0, grid%t_2,   &
+                              moist(ims,kms,jms,P_QV),                                &
+                              ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, &
+                              ips, ipe, jps, jpe, kps, kpe )
+    CALL gpu_region_end_defer
+  ELSE
+    CALL gpu_region_end
+  END IF
+#endif
   CALL after_all_rk_steps ( grid, config_flags,                  &
                             moist, chem, tracer, scalar,         &
                             th_phy, pi_phy, p_phy,               &
@@ -4962,6 +5338,11 @@ BENCH_END(bc_2d_tim)
                             imsy, imey, jmsy, jmey, kmsy, kmey,  &
                             ipsy, ipey, jpsy, jpey, kpsy, kpey   )
 
+#ifdef WRF_HIP
+  ! update_phys_fields (diagnostics_driver) recomputes th_phy_m_t0 from t_2 on the host
+  ! (boundary columns differ from moist_physics_finish's device values): refresh the mirror.
+  IF ( .NOT. gpu_defer_diag ) CALL gpu_host_wrote_r(grid%th_phy_m_t0, SIZE(grid%th_phy_m_t0))
+#endif
 
 
 #ifdef DM_PARALLEL
@@ -5090,6 +5471,16 @@ BENCH_END(bc_2d_tim)
 
 !  Max values of CFL for adaptive time step scheme
 
+#ifdef WRF_HIP
+   CALL gpu_forget_r(moist_tend, SIZE(moist_tend))
+   CALL gpu_forget_r(moist_old, SIZE(moist_old))
+   CALL gpu_forget_r(scalar_tend, SIZE(scalar_tend))
+   CALL gpu_forget_r(scalar_old, SIZE(scalar_old))
+   CALL gpu_forget_r(tracer_tend, SIZE(tracer_tend))
+   CALL gpu_forget_r(tracer_old, SIZE(tracer_old))
+   CALL gpu_forget_r(chem_tend, SIZE(chem_tend))
+   CALL gpu_forget_r(chem_old, SIZE(chem_old))
+#endif
    DEALLOCATE(max_vert_cfl_tmp)
    DEALLOCATE(max_horiz_cfl_tmp)
 

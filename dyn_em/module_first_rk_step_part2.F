@@ -58,6 +58,9 @@ CONTAINS
     USE module_fddaobs_driver, ONLY : fddaobs_driver
     USE module_bc, ONLY : set_physical_bc3d, set_physical_bc2d
     USE module_physics_addtendc, ONLY : update_phy_ten
+#ifdef WRF_HIP
+    USE module_gpu_state, ONLY : gpu_site
+#endif
 
     USE module_sfs_driver !JDM
     USE module_stoch, ONLY : update_stoch_ten, perturb_physics_tend, RAND_PERT_UPDATE, contiguize_2d
@@ -388,6 +391,9 @@ BENCH_START(cal_phy_tend)
 
       DO ij = 1 , grid%num_tiles
 
+#ifdef WRF_HIP
+      CALL gpu_site('part2_phy_tend')
+#endif
         CALL wrf_debug ( 200 , ' call calculate_phy_tend' )
         CALL calculate_phy_tend (config_flags,grid%c1h,grid%c2h,       &
                      grid%mut,grid%muu,grid%muv,pi_phy,                &
@@ -430,6 +436,9 @@ BENCH_START(comp_diff_metrics_tim)
          !$OMP PARALLEL DO   &
          !$OMP PRIVATE ( ij )
          DO ij = 1 , grid%num_tiles
+#ifdef WRF_HIP
+      CALL gpu_site('part2_diff_metrics')
+#endif
            CALL wrf_debug ( 200 , ' call compute_diff_metrics ' )
            CALL compute_diff_metrics ( config_flags, grid%ph_2, grid%phb, grid%z, grid%rdz, grid%rdzw, &
                                        grid%zx, grid%zy, grid%rdx, grid%rdy,                      &
@@ -513,6 +522,9 @@ BENCH_START(deform_div_tim)
 
          DO ij = 1 , grid%num_tiles
 
+#ifdef WRF_HIP
+      CALL gpu_site('part2_deform')
+#endif
            CALL wrf_debug ( 200 , ' call cal_deform_and_div' )
            CALL cal_deform_and_div ( config_flags,grid%u_2,grid%v_2,grid%w_2,grid%div,  &
                                      grid%defor11,grid%defor22,grid%defor33,            &
@@ -615,6 +627,9 @@ BENCH_START(calc_tke_tim)
          ENDIF
 !!
 
+#ifdef WRF_HIP
+      CALL gpu_site('part2_km_kh')
+#endif
            CALL wrf_debug ( 200 , ' call calculate_km_kh' )
            CALL calculate_km_kh( config_flags,grid%dt,grid%dampcoef,grid%zdamp,         &
                                  config_flags%damp_opt,                                 &
@@ -660,6 +675,9 @@ BENCH_START(phy_bc_tim)
 
        DO ij = 1 , grid%num_tiles
 
+#ifdef WRF_HIP
+      CALL gpu_site('part2_phy_bc')
+#endif
          CALL wrf_debug ( 200 , ' call phy_bc' )
          CALL phy_bc (config_flags,grid%div,grid%defor11,grid%defor22,grid%defor33,            &
                       grid%defor12,grid%defor13,grid%defor23,      &
@@ -775,6 +793,9 @@ BENCH_START(update_phy_ten_tim)
 
        DO ij = 1 , grid%num_tiles
 
+#ifdef WRF_HIP
+      CALL gpu_site('part2_update_phy_ten')
+#endif
          CALL wrf_debug ( 200 , ' call update_phy_ten' )
 #if ( WRF_DFI_RADAR == 1 )
          if (config_flags%cu_physics .gt. 0) then

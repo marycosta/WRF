@@ -76,6 +76,9 @@ CONTAINS
       
       USE module_lightning_driver, ONLY : lightning_driver      
       USE module_diag_misc, ONLY : diagnostic_output_calc, noahmp_output_calc
+#ifdef WRF_HIP
+      USE module_gpu_state, ONLY : gpu_defer_diag
+#endif
       USE module_diag_nwp, ONLY : diagnostic_output_nwp
       USE module_diag_cl, ONLY : clwrf_output_calc
       USE module_diag_pld, ONLY : pld
@@ -211,6 +214,10 @@ CONTAINS
       !  There are some fields that were defined in the first RK loop for
       !  physics and are now a time-step old.
 
+#ifdef WRF_HIP
+      ! resident deferred region end: th_phy_m_t0 already updated on the device (solve_em)
+      IF ( .NOT. gpu_defer_diag ) &
+#endif
       CALL update_phys_fields ( grid, config_flags, moist,           &
                                 ids,  ide,  jds,  jde,  kds,  kde,   &
                                 ims,  ime,  jms,  jme,  kms,  kme,   &

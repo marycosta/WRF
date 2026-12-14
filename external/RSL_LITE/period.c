@@ -11,6 +11,7 @@
 # include "mpi.h"
 #endif
 #include "rsl_lite.h"
+#include "rsl_hip_hooks.h"
 
 static int yp_curs, ym_curs, xp_curs, xm_curs ;
 
@@ -93,7 +94,36 @@ void RSL_LITE_INIT_PERIOD (
 }
 
 
+
+#ifdef WRF_HIP
+/* WRF HIP port: keep host/device copies coherent around halo packing (resident mode).
+   Defined in gpu/device_state.hip; no-ops for fields without a device mirror. */
+extern void wrf_gpu_host_read_c ( const void * host, size_t bytes ) ;
+extern void wrf_gpu_host_wrote_c ( const void * host, size_t bytes ) ;
+#define WRF_HIP_FIELD_BYTES ((size_t)(*ime0-*ims0+1)*(size_t)(*jme0-*jms0+1)*(size_t)(*kme0-*kms0+1)*(size_t)(*typesize0))
+#endif
+static void RSL_LITE_PACK_PERIOD_IMPL ( int* Fcomm0, char * buf , int * shw0 , int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * stag0 ,
+           int *me0, int * np0 , int * np_x0 , int * np_y0 , 
+           int * ids0 , int * ide0 , int * jds0 , int * jde0 , int * kds0 , int * kde0 ,
+           int * ims0 , int * ime0 , int * jms0 , int * jme0 , int * kms0 , int * kme0 ,
+           int * ips0 , int * ipe0 , int * jps0 , int * jpe0 , int * kps0 , int * kpe0 )
+;
+
 void RSL_LITE_PACK_PERIOD ( int* Fcomm0, char * buf , int * shw0 , int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * stag0 ,
+           int *me0, int * np0 , int * np_x0 , int * np_y0 , 
+           int * ids0 , int * ide0 , int * jds0 , int * jde0 , int * kds0 , int * kde0 ,
+           int * ims0 , int * ime0 , int * jms0 , int * jme0 , int * kms0 , int * kme0 ,
+           int * ips0 , int * ipe0 , int * jps0 , int * jpe0 , int * kps0 , int * kpe0 )
+{
+#ifdef WRF_HIP
+  /* periodic exchanges may be self-copies even on one rank: always keep coherent */
+#endif
+  RSL_LITE_PACK_PERIOD_IMPL ( Fcomm0, buf, shw0, typesize0, xy0, pu0, imemord, stag0, me0, np0, np_x0, np_y0, ids0, ide0, jds0, jde0, kds0, kde0, ims0, ime0, jms0, jme0, kms0, kme0, ips0, ipe0, jps0, jpe0, kps0, kpe0 ) ;
+#ifdef WRF_HIP
+#endif
+}
+
+static void RSL_LITE_PACK_PERIOD_IMPL ( int* Fcomm0, char * buf , int * shw0 , int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * stag0 ,
            int *me0, int * np0 , int * np_x0 , int * np_y0 , 
            int * ids0 , int * ide0 , int * jds0 , int * jde0 , int * kds0 , int * kde0 ,
            int * ims0 , int * ime0 , int * jms0 , int * jme0 , int * kms0 , int * kme0 ,

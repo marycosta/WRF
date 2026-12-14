@@ -19,6 +19,7 @@ MODULES =       module_driver_constants.o  \
                 module_machine.o           \
                 module_nesting.o           \
                 module_wrf_error.o         \
+                module_gpu_state.o         \
                 module_state_description.o \
                 module_sm.o                \
                 module_io.o                \

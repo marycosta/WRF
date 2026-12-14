@@ -52,6 +52,10 @@ CONTAINS
     USE module_force_scm
     USE module_convtrans_prep
     USE module_big_step_utilities_em, ONLY : phy_prep
+#ifdef WRF_HIP
+    USE module_sf_sfclayrev, ONLY : sfc_uv_prep_ok
+    USE module_gpu_state, ONLY : gpu_keep_r, gpu_persist_r, gpu_host_sync_all, gpu_host_read_r, gpu_site, gpu_clean_r, wrf_gpu_mode, GPU_OFF, GPU_RESIDENT
+#endif
 !use module_scalar_tables
 #ifdef DM_PARALLEL
     USE module_dm, ONLY : local_communicator, mytask, ntasks, ntasks_x, ntasks_y, local_communicator_periodic, wrf_dm_maxval
@@ -203,6 +207,34 @@ BENCH_START(init_zero_tend_tim)
 
        END DO
        !$OMP END PARALLEL DO
+#ifdef WRF_HIP
+       ! Device zeroed the tendencies; repeat it on the (in-sync since pre_part1) host copies
+       ! and clear their dirty flags instead of downloading zeros at post_phy_prep.
+       IF ( wrf_gpu_mode == GPU_RESIDENT ) THEN
+         wrf_gpu_mode = GPU_OFF
+         DO ij = 1 , grid%num_tiles
+           CALL init_zero_tendency ( ru_tendf, rv_tendf, rw_tendf,     &
+                                     ph_tendf, t_tendf, tke_tend,      &
+                                     mu_tendf,                         &
+                                     moist_tend,chem_tend,scalar_tend, &
+                                     tracer_tend,num_tracer,           &
+                                     num_moist,num_chem,num_scalar,    &
+                                     rk_step,                          &
+                                     ids, ide, jds, jde, kds, kde,     &
+                                     ims, ime, jms, jme, kms, kme,     &
+                                     grid%i_start(ij), grid%i_end(ij), &
+                                     grid%j_start(ij), grid%j_end(ij), &
+                                     k_start, k_end                   )
+         END DO
+         wrf_gpu_mode = GPU_RESIDENT
+         CALL gpu_clean_r(ru_tendf, SIZE(ru_tendf)) ; CALL gpu_clean_r(rv_tendf, SIZE(rv_tendf))
+         CALL gpu_clean_r(rw_tendf, SIZE(rw_tendf)) ; CALL gpu_clean_r(ph_tendf, SIZE(ph_tendf))
+         CALL gpu_clean_r(t_tendf, SIZE(t_tendf)) ; CALL gpu_clean_r(tke_tend, SIZE(tke_tend))
+         CALL gpu_clean_r(mu_tendf, SIZE(mu_tendf)) ; CALL gpu_clean_r(moist_tend, SIZE(moist_tend))
+         CALL gpu_clean_r(chem_tend, SIZE(chem_tend)) ; CALL gpu_clean_r(scalar_tend, SIZE(scalar_tend))
+         CALL gpu_clean_r(tracer_tend, SIZE(tracer_tend))
+       END IF
+#endif
 BENCH_END(init_zero_tend_tim)
 
 #ifdef DM_PARALLEL
@@ -231,6 +263,84 @@ BENCH_END(init_zero_tend_tim)
                         k_start, k_end                                   )
       ENDDO
       !$OMP END PARALLEL DO
+#ifdef WRF_HIP
+      ! phy_prep runs on the GPU (resident): its outputs stay device-valid across the physics
+      ! flushes until gpu_unkeep_all (grid ones persist across steps); host glue reads them.
+      CALL gpu_keep_r(th_phy, SIZE(th_phy)) ; CALL gpu_keep_r(p_phy, SIZE(p_phy))
+      CALL gpu_keep_r(pi_phy, SIZE(pi_phy)) ; CALL gpu_keep_r(p8w, SIZE(p8w))
+      CALL gpu_keep_r(t8w, SIZE(t8w)) ; CALL gpu_keep_r(dz8w, SIZE(dz8w))
+      CALL gpu_persist_r(grid%rho, SIZE(grid%rho), 1)
+      CALL gpu_persist_r(grid%th_phy_m_t0, SIZE(grid%th_phy_m_t0), 1)
+      CALL gpu_persist_r(grid%u_phy, SIZE(grid%u_phy), 1)
+      CALL gpu_persist_r(grid%v_phy, SIZE(grid%v_phy), 1)
+      CALL gpu_persist_r(grid%t_phy, SIZE(grid%t_phy), 1)
+      CALL gpu_persist_r(grid%z, SIZE(grid%z), 1)
+      CALL gpu_persist_r(grid%z_at_w, SIZE(grid%z_at_w), 1)
+      CALL gpu_persist_r(grid%p_hyd, SIZE(grid%p_hyd), 1)
+      CALL gpu_persist_r(grid%p_hyd_w, SIZE(grid%p_hyd_w), 1)
+      ! Targeted download of the phy_prep outputs the host driver glue still reads (Dorian path:
+      ! rad/sfclayrev/noah/ysu/gwdo glue).
+      ! Not downloaded (device-only until region_end): th_phy p_phy rho p8w dz8w th_phy_m_t0 z z_at_w.
+      ! Env WRF_GPU_PHYPREP_DL=comma list overrides; 'all' = full gpu_host_sync_all('post_phy_prep').
+      BLOCK
+        CHARACTER(LEN=512) :: dl
+        INTEGER :: ln, st, pm
+        CALL get_environment_variable('WRF_GPU_PHYPREP_DL', dl, ln, st)
+        IF (st /= 0) THEN
+          dl = 'all'   ! untested physics combinations keep the full sync
+          IF ( ANY(config_flags%ra_lw_physics == (/0,4/)) .AND. ANY(config_flags%ra_sw_physics == (/0,4/)) .AND. &
+               ANY(config_flags%sf_sfclay_physics == (/0,1/)) .AND. ANY(config_flags%sf_surface_physics == (/0,2/)) .AND. &
+               ANY(config_flags%bl_pbl_physics == (/0,1/)) .AND. config_flags%cu_physics == 0 .AND. &
+               ANY(config_flags%mp_physics == (/0,6/)) ) THEN
+            ! sfc/pbl driver glue runs in sfc_uv_prep/pbl_uv_prep (device); only the RRTMG
+            ! column preparation reads phy_prep outputs on the host, on radiation steps.
+            dl = 'none'
+            IF ( (config_flags%ra_lw_physics > 0 .OR. config_flags%ra_sw_physics > 0) .AND. &
+                 ( grid%itimestep == 1 .OR. grid%radt == 0. .OR. grid%stepra <= 1 .OR. &
+                   config_flags%use_adaptive_time_step .OR. &
+                   MOD(grid%itimestep, MAX(grid%stepra,1)) == 1 + grid%ra_call_offset ) ) &
+              dl = 't_phy,pi_phy,t8w,p_hyd,p_hyd_w'
+            ! PBL tendencies are zeroed on the device (pbl_uv_prep) and only read by kernels:
+            ! keep their mirrors across steps (no re-upload at gwdo / part2 calculate_phy_tend)
+            IF (config_flags%bl_pbl_physics == 1) THEN
+              ! device-only (mode 2): readers are ysu/gwdo/calculate_phy_tend/phy_bc/
+              ! update_phy_ten/phy_prep_part2 kernels; host reader diag_misc only with acc_phy_tend
+              ! (and history output, hooked by gpu_download_all)
+              pm = MERGE(2, 1, config_flags%acc_phy_tend == 0)
+              CALL gpu_persist_r(grid%rublten, SIZE(grid%rublten), pm)
+              CALL gpu_persist_r(grid%rvblten, SIZE(grid%rvblten), pm)
+              CALL gpu_persist_r(grid%rthblten, SIZE(grid%rthblten), pm)
+              CALL gpu_persist_r(grid%rqvblten, SIZE(grid%rqvblten), pm)
+              CALL gpu_persist_r(grid%rqcblten, SIZE(grid%rqcblten), pm)
+              CALL gpu_persist_r(grid%rqiblten, SIZE(grid%rqiblten), pm)
+            END IF
+          END IF
+        END IF
+        dl = ','//TRIM(dl)//','
+        IF (INDEX(dl,',all,') > 0) CALL gpu_host_sync_all('post_phy_prep')
+        IF (INDEX(dl,',th_phy,') > 0) CALL gpu_host_read_r(th_phy, SIZE(th_phy))
+        IF (INDEX(dl,',p_phy,') > 0) CALL gpu_host_read_r(p_phy, SIZE(p_phy))
+        IF (INDEX(dl,',pi_phy,') > 0) CALL gpu_host_read_r(pi_phy, SIZE(pi_phy))
+        IF (INDEX(dl,',p8w,') > 0) CALL gpu_host_read_r(p8w, SIZE(p8w))
+        IF (INDEX(dl,',t8w,') > 0) CALL gpu_host_read_r(t8w, SIZE(t8w))
+        IF (INDEX(dl,',dz8w,') > 0) CALL gpu_host_read_r(dz8w, SIZE(dz8w))
+        IF (INDEX(dl,',rho,') > 0) CALL gpu_host_read_r(grid%rho, SIZE(grid%rho))
+        IF (INDEX(dl,',th_phy_m_t0,') > 0) CALL gpu_host_read_r(grid%th_phy_m_t0, SIZE(grid%th_phy_m_t0))
+        IF (INDEX(dl,',u_phy,') > 0) CALL gpu_host_read_r(grid%u_phy, SIZE(grid%u_phy))
+        IF (INDEX(dl,',v_phy,') > 0) CALL gpu_host_read_r(grid%v_phy, SIZE(grid%v_phy))
+        IF (INDEX(dl,',t_phy,') > 0) CALL gpu_host_read_r(grid%t_phy, SIZE(grid%t_phy))
+        IF (INDEX(dl,',z,') > 0) CALL gpu_host_read_r(grid%z, SIZE(grid%z))
+        IF (INDEX(dl,',z_at_w,') > 0) CALL gpu_host_read_r(grid%z_at_w, SIZE(grid%z_at_w))
+        IF (INDEX(dl,',p_hyd,') > 0) CALL gpu_host_read_r(grid%p_hyd, SIZE(grid%p_hyd))
+        IF (INDEX(dl,',p_hyd_w,') > 0) CALL gpu_host_read_r(grid%p_hyd_w, SIZE(grid%p_hyd_w))
+        ! debug: WRF_GPU_PHYPREP_POISON + WRF_GPU_SKIP_SYNC=post_phy_prep + WRF_GPU_DEVONLY_POISON
+        ! NaN-fills the host copies of everything not downloaded above (checks the list)
+        CALL get_environment_variable('WRF_GPU_PHYPREP_POISON', status=st)
+        IF (st == 0 .AND. INDEX(dl,',all,') == 0) CALL gpu_host_sync_all('post_phy_prep')
+      END BLOCK
+      CALL gpu_site('part1_rad')
+#endif
+      sfc_uv_prep_ok = config_flags%obs_nudge_opt == 0
 
 BENCH_END(phy_prep_tim)
 
@@ -270,6 +380,9 @@ BENCH_END(phy_prep_tim)
       CALL wrf_debug ( 200 , ' call radiation_driver' )
 BENCH_START(rad_driver_tim)
 
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
       CALL radiation_driver(                                                  &
      &         p_top=grid%p_top & !DJW 140312 added p_top for vertical nesting
      &        ,ACFRCV=grid%acfrcv      ,ACFRST=grid%acfrst      ,ALBEDO=grid%albedo  &
@@ -539,6 +652,9 @@ BENCH_START(rad_driver_tim)
      &         ,sw_difdflux=grid%sw_difdflux          &
 #endif
                                                       )
+#ifdef WRF_HIP
+      CALL wrf_toc('radiation_driver')
+#endif
 
 BENCH_END(rad_driver_tim)
 
@@ -570,6 +686,9 @@ BENCH_START(surf_driver_tim)
 #     include "HALO_PWP.inc"
 #endif
 
+#ifdef WRF_HIP
+      CALL gpu_site('part1_sfc')
+#endif
       CALL wrf_debug ( 200 , ' call surface_driver' )
 
       if( grid%num_nests .lt. 1 )then
@@ -600,6 +719,9 @@ BENCH_START(surf_driver_tim)
 
 
 
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
       CALL surface_driver(                                                &
      &        HYDRO_dt=HYDRO_dt,  sfcheadrt=grid%sfcheadrt,               &
      &        INFXSRT=grid%INFXSRT,  soldrain=grid%soldrain,              &
@@ -1140,6 +1262,9 @@ BENCH_START(surf_driver_tim)
      &        ,pert_noah_smois=config_flags%pert_noah_smois                          &
      &        ,pert_noah_tslb=config_flags%pert_noah_tslb                            &
      &                                                           )
+#ifdef WRF_HIP
+      CALL wrf_toc('surface_driver')
+#endif
 
 #ifdef WRF_HYDRO
         if(HYDRO_dt .gt. 1 ) call wrf_drv_HYDRO(HYDRO_dt, grid,  &
@@ -1159,8 +1284,14 @@ BENCH_END(surf_driver_tim)
 #endif
 #endif
 
+#ifdef WRF_HIP
+      CALL gpu_site('part1_pbl')
+#endif
       CALL wrf_debug ( 200 , ' call pbl_driver' )
 BENCH_START(pbl_driver_tim)
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
       CALL pbl_driver(                                                              &
      &         AKHS=grid%akhs          ,AKMS=grid%akms                              &
      &        ,BL_PBL_PHYSICS=config_flags%bl_pbl_physics                           &
@@ -1382,6 +1513,9 @@ BENCH_START(pbl_driver_tim)
 #endif
      &        ,QNORM=grid%QNORM, fasdas=config_flags%fasdas               & !fasdas
      &        )
+#ifdef WRF_HIP
+      CALL wrf_toc('pbl_driver')
+#endif
 
 #if (WRF_CHEM == 1)
 #ifdef DM_PARALLEL
@@ -1550,6 +1684,9 @@ BENCH_END(fire_driver_tim)
 
 ! cumulus para.
 
+#ifdef WRF_HIP
+      CALL gpu_site('part1_cu')
+#endif
       CALL wrf_debug ( 200 , ' call cumulus_driver' )
 
 #if ( WRF_DFI_RADAR == 1 )

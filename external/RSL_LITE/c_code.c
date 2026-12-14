@@ -29,6 +29,7 @@
 #  include "mpi.h"
 #endif
 #include "rsl_lite.h"
+#include "rsl_hip_hooks.h"
 
 #define F_PACK
 
@@ -401,8 +402,55 @@ RSL_LITE_INIT_EXCH (
   xp_curs_recv = nbytes_x_recv ; xm_curs_recv = nbytes_x_recv ;
 }
 
+
+#ifdef WRF_HIP
+/* WRF HIP port: keep host/device copies coherent around halo packing (resident mode).
+   Defined in gpu/device_state.hip; no-ops for fields without a device mirror. */
+extern void wrf_gpu_host_read_c ( const void * host, size_t bytes ) ;
+extern void wrf_gpu_host_wrote_c ( const void * host, size_t bytes ) ;
+extern void wrf_gpu_halo_buf_c ( char * p, int size ) ;
+extern void wrf_gpu_halo_exch_c ( void ) ;
+extern void * wrf_gpu_halo_mpi_buf_c ( char * host, int cap, int recv ) ;
+extern void wrf_tic_c ( void ) ;
+extern void wrf_toc_c ( const char * name ) ;
+#define WRF_HIP_FIELD_BYTES ((size_t)(*ime0-*ims0+1)*(size_t)(*jme0-*jms0+1)*(size_t)(*kme0-*kms0+1)*(size_t)(*typesize0))
+#endif
+static int
+RSL_LITE_PACK_IMPL ( int * Fcomm0, char * buf , int * shw0 , 
+           int * sendbegm0 , int * sendwm0 , int * sendbegp0 , int * sendwp0 ,
+           int * recvbegm0 , int * recvwm0 , int * recvbegp0 , int * recvwp0 ,
+           int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * xstag0, /* not used */
+           int *me0, int * np0 , int * np_x0 , int * np_y0 , 
+           int * ids0 , int * ide0 , int * jds0 , int * jde0 , int * kds0 , int * kde0 ,
+           int * ims0 , int * ime0 , int * jms0 , int * jme0 , int * kms0 , int * kme0 ,
+           int * ips0 , int * ipe0 , int * jps0 , int * jpe0 , int * kps0 , int * kpe0 )
+;
+
 int
 RSL_LITE_PACK ( int * Fcomm0, char * buf , int * shw0 , 
+           int * sendbegm0 , int * sendwm0 , int * sendbegp0 , int * sendwp0 ,
+           int * recvbegm0 , int * recvwm0 , int * recvbegp0 , int * recvwp0 ,
+           int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * xstag0, /* not used */
+           int *me0, int * np0 , int * np_x0 , int * np_y0 , 
+           int * ids0 , int * ide0 , int * jds0 , int * jde0 , int * kds0 , int * kde0 ,
+           int * ims0 , int * ime0 , int * jms0 , int * jme0 , int * kms0 , int * kme0 ,
+           int * ips0 , int * ipe0 , int * jps0 , int * jpe0 , int * kps0 , int * kpe0 )
+{
+  int rc ;
+#ifdef WRF_HIP
+  int multi = ( *np_x0 > 1 || *np_y0 > 1 ) ;
+  wrf_tic_c() ;
+#endif
+  rc = RSL_LITE_PACK_IMPL ( Fcomm0, buf, shw0, sendbegm0, sendwm0, sendbegp0, sendwp0, recvbegm0, recvwm0, recvbegp0, recvwp0, typesize0, xy0, pu0, imemord, xstag0, me0, np0, np_x0, np_y0, ids0, ide0, jds0, jde0, kds0, kde0, ims0, ime0, jms0, jme0, kms0, kme0, ips0, ipe0, jps0, jpe0, kps0, kpe0 ) ;
+#ifdef WRF_HIP
+  wrf_gpu_halo_buf_c( (char *)0 , 0 ) ;
+  wrf_toc_c( "halo_pack" ) ;
+#endif
+  return rc ;
+}
+
+static int
+RSL_LITE_PACK_IMPL ( int * Fcomm0, char * buf , int * shw0 , 
            int * sendbegm0 , int * sendwm0 , int * sendbegp0 , int * sendwp0 ,
            int * recvbegm0 , int * recvwm0 , int * recvbegp0 , int * recvwp0 ,
            int * typesize0 , int * xy0 , int * pu0 , int * imemord , int * xstag0, /* not used */
@@ -470,6 +518,9 @@ RSL_LITE_PACK ( int * Fcomm0, char * buf , int * shw0 ,
     MPI_Cart_shift( *comm0 , 0, 1, &ym, &yp ) ;
     if ( yp != MPI_PROC_NULL && jpe <= jde  && jde != jpe ) {
       p = buffer_for_proc( yp , 0 , da_buf ) ;
+#ifdef WRF_HIP
+      wrf_gpu_halo_buf_c( p , buffer_size_for_proc( yp , da_buf ) ) ;
+#endif
       if ( pu == 0 ) {
         if ( sendwp > 0 ) {
           je = jpe - sendbegp + 1 ; js = je - sendwp + 1 ;
@@ -524,6 +575,9 @@ RSL_LITE_PACK ( int * Fcomm0, char * buf , int * shw0 ,
     }
     if ( ym != MPI_PROC_NULL && jps >= jds  && jps != jds ) {
       p = buffer_for_proc( ym , 0 , da_buf ) ;
+#ifdef WRF_HIP
+      wrf_gpu_halo_buf_c( p , buffer_size_for_proc( ym , da_buf ) ) ;
+#endif
       if ( pu == 0 ) {
         if ( sendwm > 0 ) {
           js = jps+sendbegm-1 ; je = js + sendwm -1 ;
@@ -582,6 +636,9 @@ RSL_LITE_PACK ( int * Fcomm0, char * buf , int * shw0 ,
     MPI_Cart_shift( *comm0, 1, 1, &xm, &xp ) ;
     if ( xp != MPI_PROC_NULL  && ipe <= ide && ide != ipe ) {
       p = buffer_for_proc( xp , 0 , da_buf ) ;
+#ifdef WRF_HIP
+      wrf_gpu_halo_buf_c( p , buffer_size_for_proc( xp , da_buf ) ) ;
+#endif
       if ( pu == 0 ) {
         if ( sendwp > 0 ) {
           js = JMAX(jps-shw) ; je = JMIN(jpe+shw) ;
@@ -638,6 +695,9 @@ RSL_LITE_PACK ( int * Fcomm0, char * buf , int * shw0 ,
     }
     if ( xm != MPI_PROC_NULL  && ips >= ids && ids != ips ) {
       p = buffer_for_proc( xm , 0 , da_buf ) ;
+#ifdef WRF_HIP
+      wrf_gpu_halo_buf_c( p , buffer_size_for_proc( xm , da_buf ) ) ;
+#endif
       if ( pu == 0 ) {
         if ( sendwm > 0 ) {
           js = JMAX(jps-shw) ; je = JMIN(jpe+shw) ;
@@ -992,6 +1052,16 @@ RSL_LITE_PACK_AD ( int * Fcomm0, char * buf , int * shw0 ,
 
 }
 #endif
+#ifdef WRF_HIP
+/* GPU-aware MPI: device stage of the RSL buffer (host pointer when the mode is off) */
+static void * rsl_mpibuf ( int P, int N, int kind ) {
+  char * h = buffer_for_proc( P, N, kind ) ;   /* may reallocate: query the size afterwards */
+  return wrf_gpu_halo_mpi_buf_c( h, buffer_size_for_proc( P, kind ), kind == RSL_RECVBUF ) ;
+}
+#define RSL_MPIBUF(P,N,KIND) rsl_mpibuf( P, N, KIND )
+#else
+#define RSL_MPIBUF(P,N,KIND) buffer_for_proc( P, N, KIND )
+#endif
 #ifndef STUBMPI
 static MPI_Request yp_recv, ym_recv, yp_send, ym_send ;
 static MPI_Request xp_recv, xm_recv, xp_send, xm_send ;
@@ -1010,19 +1080,23 @@ RSL_LITE_EXCH_Y ( int * Fcomm0, int *me0, int * np0 , int * np_x0 , int * np_y0 
   comm0 = &dummy_comm ;
   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
   comm = *comm0 ; me = *me0 ; np = *np0 ; np_x = *np_x0 ; np_y = *np_y0 ;
+#ifdef WRF_HIP
+  wrf_tic_c() ;
+  wrf_gpu_halo_exch_c() ;
+#endif
   if ( np_y > 1 ) {
     MPI_Cart_shift( *comm0, 0, 1, &ym, &yp ) ;
     if ( yp != MPI_PROC_NULL && *recvw_p > 0 ) {
-      ierr=MPI_Irecv ( buffer_for_proc( yp, yp_curs_recv, RSL_RECVBUF ), yp_curs_recv, MPI_CHAR, yp, me, comm, &yp_recv ) ;
+      ierr=MPI_Irecv ( RSL_MPIBUF( yp, yp_curs_recv, RSL_RECVBUF ), yp_curs_recv, MPI_CHAR, yp, me, comm, &yp_recv ) ;
     }
     if ( ym != MPI_PROC_NULL && *recvw_m > 0 ) {
-      ierr=MPI_Irecv ( buffer_for_proc( ym, ym_curs_recv, RSL_RECVBUF ), ym_curs_recv, MPI_CHAR, ym, me, comm, &ym_recv ) ;
+      ierr=MPI_Irecv ( RSL_MPIBUF( ym, ym_curs_recv, RSL_RECVBUF ), ym_curs_recv, MPI_CHAR, ym, me, comm, &ym_recv ) ;
     }
     if ( yp != MPI_PROC_NULL && *sendw_p > 0 ) {
-      ierr=MPI_Isend ( buffer_for_proc( yp, 0,       RSL_SENDBUF ), yp_curs, MPI_CHAR, yp, yp, comm, &yp_send ) ;
+      ierr=MPI_Isend ( RSL_MPIBUF( yp, 0, RSL_SENDBUF ), yp_curs, MPI_CHAR, yp, yp, comm, &yp_send ) ;
     }
     if ( ym != MPI_PROC_NULL && *sendw_m > 0 ) {
-      ierr=MPI_Isend ( buffer_for_proc( ym, 0,       RSL_SENDBUF ), ym_curs, MPI_CHAR, ym, ym, comm, &ym_send ) ;
+      ierr=MPI_Isend ( RSL_MPIBUF( ym, 0, RSL_SENDBUF ), ym_curs, MPI_CHAR, ym, ym, comm, &ym_send ) ;
     }
     if ( yp != MPI_PROC_NULL && *recvw_p > 0 ) {  MPI_Wait( &yp_recv, &stat ) ;  }
     if ( ym != MPI_PROC_NULL && *recvw_m > 0 ) {  MPI_Wait( &ym_recv, &stat ) ;  }
@@ -1032,6 +1106,9 @@ RSL_LITE_EXCH_Y ( int * Fcomm0, int *me0, int * np0 , int * np_x0 , int * np_y0 
   yp_curs = 0 ; ym_curs = 0 ; xp_curs = 0 ; xm_curs = 0 ;
   yp_curs_recv = 0 ; ym_curs_recv = 0 ; 
   xp_curs_recv = 0 ; xm_curs_recv = 0 ;
+#ifdef WRF_HIP
+  wrf_toc_c( "halo_exch" ) ;
+#endif
 #endif
 }
 
@@ -1048,19 +1125,23 @@ RSL_LITE_EXCH_X ( int * Fcomm0, int *me0, int * np0 , int * np_x0 , int * np_y0 
   comm0 = &dummy_comm ;
   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
   comm = *comm0 ; me = *me0 ; np = *np0 ; np_x = *np_x0 ; np_y = *np_y0 ;
+#ifdef WRF_HIP
+  wrf_tic_c() ;
+  wrf_gpu_halo_exch_c() ;
+#endif
   if ( np_x > 1 ) {
     MPI_Cart_shift( *comm0, 1, 1, &xm, &xp ) ;
     if ( xp != MPI_PROC_NULL && *recvw_p > 0 ) {
-      MPI_Irecv ( buffer_for_proc( xp, xp_curs_recv, RSL_RECVBUF ), xp_curs_recv, MPI_CHAR, xp, me, comm, &xp_recv ) ;
+      MPI_Irecv ( RSL_MPIBUF( xp, xp_curs_recv, RSL_RECVBUF ), xp_curs_recv, MPI_CHAR, xp, me, comm, &xp_recv ) ;
     }
     if ( xm != MPI_PROC_NULL && *recvw_m > 0 ) {
-      MPI_Irecv ( buffer_for_proc( xm, xm_curs_recv, RSL_RECVBUF ), xm_curs_recv, MPI_CHAR, xm, me, comm, &xm_recv ) ;
+      MPI_Irecv ( RSL_MPIBUF( xm, xm_curs_recv, RSL_RECVBUF ), xm_curs_recv, MPI_CHAR, xm, me, comm, &xm_recv ) ;
     }
     if ( xp != MPI_PROC_NULL && *sendw_p > 0 ) {
-      MPI_Isend ( buffer_for_proc( xp, 0,       RSL_SENDBUF ), xp_curs, MPI_CHAR, xp, xp, comm, &xp_send ) ;
+      MPI_Isend ( RSL_MPIBUF( xp, 0, RSL_SENDBUF ), xp_curs, MPI_CHAR, xp, xp, comm, &xp_send ) ;
     }
     if ( xm != MPI_PROC_NULL && *sendw_m > 0 ) {
-      MPI_Isend ( buffer_for_proc( xm, 0,       RSL_SENDBUF ), xm_curs, MPI_CHAR, xm, xm, comm, &xm_send ) ;
+      MPI_Isend ( RSL_MPIBUF( xm, 0, RSL_SENDBUF ), xm_curs, MPI_CHAR, xm, xm, comm, &xm_send ) ;
     }
     if ( xp != MPI_PROC_NULL && *recvw_p > 0 ) {  MPI_Wait( &xp_recv, &stat ) ;  }
     if ( xm != MPI_PROC_NULL && *recvw_m > 0 ) {  MPI_Wait( &xm_recv, &stat ) ;  }
@@ -1070,6 +1151,9 @@ RSL_LITE_EXCH_X ( int * Fcomm0, int *me0, int * np0 , int * np_x0 , int * np_y0 
   yp_curs = 0 ; ym_curs = 0 ; xp_curs = 0 ; xm_curs = 0 ;
   yp_curs_recv = 0 ; ym_curs_recv = 0 ; 
   xp_curs_recv = 0 ; xm_curs_recv = 0 ;
+#ifdef WRF_HIP
+  wrf_toc_c( "halo_exch" ) ;
+#endif
 #endif
 }
 

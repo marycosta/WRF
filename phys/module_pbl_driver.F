@@ -195,6 +195,9 @@ CONTAINS
    USE module_bl_myjpbl
    USE module_bl_qnsepbl
    USE module_bl_ysu
+#ifdef WRF_HIP
+   USE module_gpu_state, ONLY : gpu_persist_r, gpu_drop_r
+#endif
    USE module_bl_shinhong
    USE module_bl_mrf
    USE module_bl_gfs
@@ -850,6 +853,7 @@ CONTAINS
    LOGICAL :: radiation
    LOGICAL :: flag_bep
    LOGICAL :: flag_myjsfc
+   LOGICAL :: uv_glue
    LOGICAL :: flag_qv, flag_qc, flag_qr, flag_qi, flag_qs, flag_qg, &
               flag_qnc,flag_qni, flag_qnwfa, flag_qnifa, flag_qnbca
    CHARACTER*256 :: message
@@ -1036,6 +1040,21 @@ CONTAINS
    
 ! SAVE OLD VALUES
 
+   ! YSU: wind copy, PSFC and tendency zeroing run in pbl_uv_prep (HIP kernel in resident mode)
+   uv_glue = bl_pbl_physics .EQ. YSUSCHEME .AND. PRESENT(RQCBLTEN) .AND. PRESENT(RQVBLTEN) &
+             .AND. PRESENT(RQIBLTEN) .AND. .NOT. (flag_QNI .AND. PRESENT(RQNIBLTEN))
+   IF (uv_glue) THEN
+      DO ij = 1 , num_tiles
+         CALL pbl_uv_prep(u_phy, v_phy, p8w, u_phytmp, v_phytmp, psfc, rthblten, rublten, &
+              rvblten, rqvblten, rqcblten, rqiblten, u_frame, v_frame, flag_qi,          &
+              ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme,                &
+              i_start(ij), i_end(ij), j_start(ij), j_end(ij), kts, kte)
+      ENDDO
+#ifdef WRF_HIP
+      CALL gpu_persist_r(u_phytmp, SIZE(u_phytmp), 2) ; CALL gpu_persist_r(v_phytmp, SIZE(v_phytmp), 2)
+#endif
+   ENDIF
+
    !$OMP PARALLEL DO   &
    !$OMP PRIVATE ( ij,i,j,k )
 
@@ -1046,6 +1065,7 @@ CONTAINS
          USTOLD(i,j)=UST(i,j)
          ZNTOLD(i,j)=ZNT(i,j)
          HPBL_HOLD(i,j)=PBLH(i,j)
+         IF (uv_glue) CYCLE
 
          DO k=kts,kte
             v_phytmp(i,k,j)=v_phy(i,k,j)+v_frame
@@ -2326,6 +2346,11 @@ CONTAINS
 
    ENDDO
    !$OMP END PARALLEL DO
+#ifdef WRF_HIP
+   IF (uv_glue) THEN   ! dying automatics: discard the device-only copies
+     CALL gpu_drop_r(u_phytmp, SIZE(u_phytmp)) ; CALL gpu_drop_r(v_phytmp, SIZE(v_phytmp))
+   ENDIF
+#endif
 
    ENDIF
 

@@ -1,0 +1,10 @@
+*.o
+*.a
+*.so
+__pycache__/
+core
+core.*
+tests/**/build/
+*.out
+*.tmp
+rp_*/

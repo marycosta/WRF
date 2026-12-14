@@ -1,0 +1,17 @@
+diff --git a/mp_wsm6.F90 b/mp_wsm6.F90
+index ec2d1dc..ec5be41 100644
+--- a/mp_wsm6.F90
++++ b/mp_wsm6.F90
+@@ -62,6 +62,12 @@
+ 
+  real(kind=kind_phys),public,save:: pidn0s,pidnc
+ 
++!WRF HIP port (phys/module_mp_wsm6.F wsm6_main dispatcher passes these to the GPU kernel):
++ public:: qc0,qck1,g6pbr,pvtr,pacrr,precr1,precr2,roqimax,pvts,precs1,precs2,pidn0r,pacrc,  &
++          n0g,bvtg,pvtg,pacrg,precg1,precg2,pidn0g,xlv1,pi,rslopermax,rslopesmax,           &
++          rslopegmax,rsloperbmax,rslopesbmax,rslopegbmax,rsloper2max,rslopes2max,           &
++          rslopeg2max,rsloper3max,rslopes3max,rslopeg3max
++
+ 
+  contains
+ 

@@ -11,6 +11,9 @@
 !    USE module_date_time
     USE module_model_constants
     USE module_utility
+#ifdef WRF_HIP
+    USE module_gpu_state, ONLY : gpu_download_all
+#endif
     IMPLICIT NONE
 #include "wrf_io_flags.h"
 #include "wrf_status_codes.h"
@@ -110,6 +113,10 @@
 
     WRITE(wrf_err_message,*)'output_wrf: begin, fid = ',fid
     CALL wrf_debug( 300 , wrf_err_message )
+#ifdef WRF_HIP
+    ! devonly mirrors (dyn_em/solve_em.F) are not downloaded at region ends
+    CALL gpu_download_all()
+#endif
 
     CALL modify_io_masks ( grid%id )   ! this adjusts the I/O masks according to the users run-time specs, if any
 

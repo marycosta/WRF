@@ -11524,6 +11524,273 @@ contains
       end module rrtmg_lw_rad
 
 !------------------------------------------------------------------
+#ifdef WRF_HIP
+!------------------------------------------------------------------------------
+! rrtmg_lw_gpu: HIP dispatch of rrtmg_lw (gpu/physics_rrtmg_lw.hip, kernel code generated
+! from rrtmg_lw_rad by gpu/tools/f2hip.py -- regenerate with gpu/tools/gen_rrtmg.sh).
+! Hand-written (not gen_dispatch.py): rrtmg_lw has assumed-shape dummies and reads ~140
+! module tables, which are uploaded once on the first call (rrtmg_lw_upload*.inc).
+! All arguments are driver temporaries (RRTMG_LWRAD batches its columns into them):
+!  shadow:   run GPU and CPU, compare the fluxes/heating rates, keep the CPU result;
+!  resident: run GPU only, download the outputs, forget the temporaries' mirrors.
+!------------------------------------------------------------------------------
+      module rrtmg_lw_gpu
+      use, intrinsic :: iso_c_binding
+      use module_gpu_state
+      use rrtmg_lw_rad, only: rrtmg_lw
+      implicit none
+      private
+      public :: rrtmg_lw_dispatch, rrtmg_lw_gpu_upload, mcica_lw_dispatch, mcica_decorr
+      logical, save :: uploaded = .false.
+      interface
+        subroutine f2hip_lw_upload_c(id, h, nbytes) bind(C, name='f2hip_lw_upload_c')
+          import :: c_int, c_ptr, c_long
+          integer(c_int), value :: id
+          type(c_ptr), value :: h
+          integer(c_long), value :: nbytes
+        end subroutine
+      end interface
+      contains
+
+      subroutine f2hip_up_r(id, a, n)
+        integer, intent(in) :: id, n
+        real, target, intent(in) :: a(*)
+        call f2hip_lw_upload_c(int(id, c_int), c_loc(a(1)), int(n, c_long)*4_c_long)
+      end subroutine f2hip_up_r
+      subroutine f2hip_up_i(id, a, n)
+        integer, intent(in) :: id, n
+        integer, target, intent(in) :: a(*)
+        call f2hip_lw_upload_c(int(id, c_int), c_loc(a(1)), int(n, c_long)*4_c_long)
+      end subroutine f2hip_up_i
+
+! decorrelation length of mcica_subcol_lw/sw (same expression, evaluated per column on the host)
+      real function mcica_decorr(idcor, juldat, lat)
+        integer, intent(in) :: idcor, juldat
+        real, intent(in) :: lat
+        real, parameter :: am1 = 1.4315, am2 = 2.1219, am4 = -25.584, amr = 7.
+        real, parameter :: Zo_default = 2500.
+        real :: am3
+        if (idcor .eq. 1) then
+           if (juldat .gt. 181) then
+              am3 = -4. * amr / 365. * (juldat-272)
+           else
+              am3 = 4. * amr / 365. * (juldat-91)
+           endif
+           mcica_decorr = ( am1 + am2 * exp(-(lat - am3)**2 / (am4*am4)) ) * 1.e3
+        else
+           mcica_decorr = Zo_default
+        endif
+      end function mcica_decorr
+
+! McICA sub-column generator (generate_stochastic_clouds, kissvec, irng=0) on the GPU for
+! the whole batch: outputs are produced in the device mirrors of cldfmcl...taucmcl, which
+! rrtmg_lw_dispatch(..., mcica_dev=.true.) then uses without uploading. Shadow mode also runs
+! the CPU generator on the batch (columns are independent: same per-column seeds) and
+! compares. ncol columns, nlay layers; inputs (ncol,nlay), tauc (nbndlw,ncol,nlay).
+      subroutine mcica_lw_dispatch(ncol, nlay, icld, permuteseed, play, cldfrac, ciwp, clwp, &
+                                   cswp, tauc, hgt, decorr, cldfmcl, ciwpmcl, clwpmcl, &
+                                   cswpmcl, taucmcl)
+        use parrrtm, only: ngptlw, nbndlw
+        use rrlw_wvn, only: ngb
+        use mcica_subcol_gen_lw, only: generate_stochastic_clouds
+        integer, intent(in) :: ncol, nlay, icld, permuteseed
+        real, intent(in), target, contiguous :: play(:,:), cldfrac(:,:), ciwp(:,:), clwp(:,:), &
+             cswp(:,:), tauc(:,:,:), hgt(:,:), decorr(:)
+        real, intent(inout), target, contiguous :: cldfmcl(:,:,:), ciwpmcl(:,:,:), &
+             clwpmcl(:,:,:), cswpmcl(:,:,:), taucmcl(:,:,:)
+        interface
+          subroutine mcica_hip(ncol, nlay, nsub, nband, icld, seed, sw, play, cld, clwp, ciwp, &
+               cswp, hgt, decorr, tauc, ssac, asmc, fsfc, nmap, cld_s, clwp_s, ciwp_s, cswp_s, &
+               tauc_s, ssac_s, asmc_s, fsfc_s) bind(C, name='mcica_hip')
+            import :: c_int, c_float
+            integer(c_int) :: ncol, nlay, nsub, nband, icld, seed, sw, nmap(*)
+            real(c_float) :: play(*), cld(*), clwp(*), ciwp(*), cswp(*), hgt(*), decorr(*), &
+                 tauc(*), ssac(*), asmc(*), fsfc(*), cld_s(*), clwp_s(*), ciwp_s(*), cswp_s(*), &
+                 tauc_s(*), ssac_s(*), asmc_s(*), fsfc_s(*)
+          end subroutine
+        end interface
+        integer, save, target :: nmap(ngptlw)
+        real, allocatable :: pmid(:,:)
+        real :: dum(1)
+        integer :: irng, nsub, nband, sw0, c0, c1
+        if (ncol < 1) return
+        if (icld < 1 .or. icld > 5) then   ! no clouds: mcica_subcol_lw returns early
+           cldfmcl = 0.; ciwpmcl = 0.; clwpmcl = 0.; cswpmcl = 0.; taucmcl = 0.
+           call gin(cldfmcl); call gin(ciwpmcl); call gin(clwpmcl); call gin(cswpmcl)
+           call gin(taucmcl)
+           return
+        end if
+        nsub = ngptlw; nband = nbndlw; sw0 = 0; dum = 0.
+        nmap = ngb(1:ngptlw)
+        call gpu_in_i(nmap, ngptlw, 'mcica_lw_nmap')
+        call gin(play); call gin(cldfrac); call gin(ciwp); call gin(clwp); call gin(cswp)
+        call gin(tauc); call gin(hgt); call gin(decorr)
+        call gmap(cldfmcl); call gmap(ciwpmcl); call gmap(clwpmcl); call gmap(cswpmcl)
+        call gmap(taucmcl)
+        call mcica_hip(ncol, nlay, nsub, nband, icld, permuteseed, sw0, play, cldfrac, clwp, &
+             ciwp, cswp, hgt, decorr, tauc, dum, dum, dum, nmap, cldfmcl, clwpmcl, ciwpmcl, &
+             cswpmcl, taucmcl, dum, dum, dum)
+        if (wrf_gpu_mode == GPU_SHADOW) then
+           allocate(pmid(ncol,nlay))
+           pmid = play*1.e2
+           do c0 = 1, ncol, 64   ! chunks: the generator keeps (nsub,ncol,nlay) work arrays on the stack
+              c1 = min(c0+63, ncol); irng = 0
+              call generate_stochastic_clouds(c1-c0+1, nlay, nsub, icld, irng, pmid(c0:c1,:), &
+                   cldfrac(c0:c1,:), clwp(c0:c1,:), ciwp(c0:c1,:), cswp(c0:c1,:), &
+                   tauc(:,c0:c1,:), hgt(c0:c1,:), decorr(c0:c1), cldfmcl(:,c0:c1,:), &
+                   clwpmcl(:,c0:c1,:), ciwpmcl(:,c0:c1,:), cswpmcl(:,c0:c1,:), &
+                   taucmcl(:,c0:c1,:), permuteseed)
+           end do
+           call chk3('mcica_lw', 'cldfmcl', cldfmcl); call chk3('mcica_lw', 'ciwpmcl', ciwpmcl)
+           call chk3('mcica_lw', 'clwpmcl', clwpmcl); call chk3('mcica_lw', 'cswpmcl', cswpmcl)
+           call chk3('mcica_lw', 'taucmcl', taucmcl)
+        end if
+        call gpu_sync   ! inputs may be compiler temporaries: drop their mirrors only after the kernel
+        call fg(play); call fg(cldfrac); call fg(ciwp); call fg(clwp); call fg(cswp)
+        call fg(tauc); call fg(hgt); call fg(decorr)
+        contains
+#include "../gpu/mcica_helpers.inc"
+      end subroutine mcica_lw_dispatch
+
+      subroutine rrtmg_lw_gpu_upload
+#include "../gpu/rrtmg_lw_upload.inc"
+        if (uploaded) return
+#include "../gpu/rrtmg_lw_upload_exec.inc"
+        uploaded = .true.
+      end subroutine rrtmg_lw_gpu_upload
+
+      subroutine rrtmg_lw_dispatch &
+            (ncol    ,nlay    ,icld    , &
+             play    ,plev    ,tlay    ,tlev    ,tsfc    , &
+             h2ovmr  ,o3vmr   ,co2vmr  ,ch4vmr  ,n2ovmr  ,o2vmr , &
+             cfc11vmr,cfc12vmr,cfc22vmr,ccl4vmr ,emis    , &
+             inflglw ,iceflglw,liqflglw,cldfmcl , &
+             taucmcl ,ciwpmcl ,clwpmcl , cswpmcl ,reicmcl ,relqmcl , resnmcl , &
+             tauaer  , &
+             uflx    ,dflx    ,hr      ,uflxc   ,dflxc,  hrc, &
+             uflxcln ,dflxcln, calc_clean_atm_diag, mcica_dev )
+      integer, intent(in) :: ncol, nlay
+      integer, intent(inout) :: icld
+      logical, intent(in), optional :: mcica_dev   ! cldfmcl..cswpmcl already valid on the device
+      real, intent(in), target, contiguous :: play(:,:), plev(:,:), tlay(:,:), tlev(:,:), tsfc(:), &
+           h2ovmr(:,:), o3vmr(:,:), co2vmr(:,:), ch4vmr(:,:), n2ovmr(:,:), o2vmr(:,:), &
+           cfc11vmr(:,:), cfc12vmr(:,:), cfc22vmr(:,:), ccl4vmr(:,:), emis(:,:)
+      integer, intent(in) :: inflglw, iceflglw, liqflglw, calc_clean_atm_diag
+      real, intent(in), target, contiguous :: cldfmcl(:,:,:), taucmcl(:,:,:), ciwpmcl(:,:,:), &
+           clwpmcl(:,:,:), cswpmcl(:,:,:), reicmcl(:,:), relqmcl(:,:), resnmcl(:,:), tauaer(:,:,:)
+      real, intent(inout), target, contiguous :: uflx(:,:), dflx(:,:), hr(:,:), uflxc(:,:), &
+           dflxc(:,:), hrc(:,:), uflxcln(:,:), dflxcln(:,:)
+      interface
+        subroutine rrtmg_lw_hip(ncol, nlay, icld, play, plev, tlay, tlev, tsfc, h2o, o3, co2, ch4, &
+             n2o, o2, c11, c12, c22, ccl4, emis, infl, icef, liqf, cldf, tauc, ciwp, clwp, cswp, &
+             reic, relq, resn, taua, uflx, dflx, hr, uflxc, dflxc, hrc, uflxcln, dflxcln, clean, &
+             ext) bind(C, name='rrtmg_lw_hip')
+          import :: c_int, c_float
+          integer(c_int) :: ncol, nlay, icld, infl, icef, liqf, clean, ext(*)
+          real(c_float) :: play(*), plev(*), tlay(*), tlev(*), tsfc(*), h2o(*), o3(*), co2(*), &
+               ch4(*), n2o(*), o2(*), c11(*), c12(*), c22(*), ccl4(*), emis(*), cldf(*), tauc(*), &
+               ciwp(*), clwp(*), cswp(*), reic(*), relq(*), resn(*), taua(*), uflx(*), dflx(*), &
+               hr(*), uflxc(*), dflxc(*), hrc(*), uflxcln(*), dflxcln(*)
+        end subroutine
+      end interface
+      integer :: ext(71), ne, icld_cpu   ! 71 = packed SIZE extents of the 33 array args
+      logical :: shadow, mdev
+
+      if (ncol < 1) return
+      call rrtmg_lw_gpu_upload
+      shadow = wrf_gpu_mode == GPU_SHADOW
+      ne = 0
+      call e2(play); call e2(plev); call e2(tlay); call e2(tlev); call e1(tsfc)
+      call e2(h2ovmr); call e2(o3vmr); call e2(co2vmr); call e2(ch4vmr); call e2(n2ovmr)
+      call e2(o2vmr); call e2(cfc11vmr); call e2(cfc12vmr); call e2(cfc22vmr); call e2(ccl4vmr)
+      call e2(emis)
+      call e3(cldfmcl); call e3(taucmcl); call e3(ciwpmcl); call e3(clwpmcl); call e3(cswpmcl)
+      call e2(reicmcl); call e2(relqmcl); call e2(resnmcl); call e3(tauaer)
+      call e2(uflx); call e2(dflx); call e2(hr); call e2(uflxc); call e2(dflxc); call e2(hrc)
+      call e2(uflxcln); call e2(dflxcln)
+
+      ! inputs: driver temporaries, always freshly written by the host
+      call gin(play); call gin(plev); call gin(tlay); call gin(tlev); call gin(tsfc)
+      call gin(h2ovmr); call gin(o3vmr); call gin(co2vmr); call gin(ch4vmr); call gin(n2ovmr)
+      call gin(o2vmr); call gin(cfc11vmr); call gin(cfc12vmr); call gin(cfc22vmr)
+      call gin(ccl4vmr); call gin(emis)
+      mdev = .false.
+      if (present(mcica_dev)) mdev = mcica_dev
+      if (.not. mdev) then
+         call gin(cldfmcl); call gin(taucmcl); call gin(ciwpmcl); call gin(clwpmcl); call gin(cswpmcl)
+      end if
+      call gin(reicmcl); call gin(relqmcl); call gin(resnmcl); call gin(tauaer)
+      ! outputs: zero first (rrtmg_lw leaves the clean-air fluxes untouched unless requested)
+      call gin(uflx); call gin(dflx); call gin(hr); call gin(uflxc); call gin(dflxc); call gin(hrc)
+      call gin(uflxcln); call gin(dflxcln)
+
+      icld_cpu = icld
+      call rrtmg_lw_hip(ncol, nlay, icld, play, plev, tlay, tlev, tsfc, h2ovmr, o3vmr, co2vmr, &
+           ch4vmr, n2ovmr, o2vmr, cfc11vmr, cfc12vmr, cfc22vmr, ccl4vmr, emis, inflglw, iceflglw, &
+           liqflglw, cldfmcl, taucmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, &
+           tauaer, uflx, dflx, hr, uflxc, dflxc, hrc, uflxcln, dflxcln, calc_clean_atm_diag, ext)
+
+      if (shadow) then
+         call rrtmg_lw(ncol, nlay, icld_cpu, play, plev, tlay, tlev, tsfc, h2ovmr, o3vmr, co2vmr, &
+              ch4vmr, n2ovmr, o2vmr, cfc11vmr, cfc12vmr, cfc22vmr, ccl4vmr, emis, inflglw, &
+              iceflglw, liqflglw, cldfmcl, taucmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, &
+              resnmcl, tauaer, uflx, dflx, hr, uflxc, dflxc, hrc, uflxcln, dflxcln, &
+              calc_clean_atm_diag)
+         icld = icld_cpu
+         call chk('uflx', uflx); call chk('dflx', dflx); call chk('hr', hr)
+         call chk('uflxc', uflxc); call chk('dflxc', dflxc); call chk('hrc', hrc)
+         if (calc_clean_atm_diag > 0) then
+            call chk('uflxcln', uflxcln); call chk('dflxcln', dflxcln)
+         end if
+      else
+         call gpu_out_r(uflx, size(uflx)); call gpu_out_r(dflx, size(dflx))
+         call gpu_out_r(hr, size(hr)); call gpu_out_r(uflxc, size(uflxc))
+         call gpu_out_r(dflxc, size(dflxc)); call gpu_out_r(hrc, size(hrc))
+         call gpu_out_r(uflxcln, size(uflxcln)); call gpu_out_r(dflxcln, size(dflxcln))
+         call gpu_sync
+      end if
+      ! the temporaries die with the caller: drop their mirrors (no-op outside resident mode)
+      call fg(play); call fg(plev); call fg(tlay); call fg(tlev); call fg(tsfc)
+      call fg(h2ovmr); call fg(o3vmr); call fg(co2vmr); call fg(ch4vmr); call fg(n2ovmr)
+      call fg(o2vmr); call fg(cfc11vmr); call fg(cfc12vmr); call fg(cfc22vmr); call fg(ccl4vmr)
+      call fg(emis); call fg(cldfmcl); call fg(taucmcl); call fg(ciwpmcl); call fg(clwpmcl)
+      call fg(cswpmcl); call fg(reicmcl); call fg(relqmcl); call fg(resnmcl); call fg(tauaer)
+      call fg(uflx); call fg(dflx); call fg(hr); call fg(uflxc); call fg(dflxc); call fg(hrc)
+      call fg(uflxcln); call fg(dflxcln)
+      call gpu_host_sync_all('post_rrtmg_lw')   ! args may be driver temporaries
+      contains
+        subroutine e1(a)
+          real, intent(in) :: a(:)
+          ext(ne+1) = size(a); ne = ne + 1
+        end subroutine
+        subroutine e2(a)
+          real, intent(in) :: a(:,:)
+          ext(ne+1) = size(a,1); ext(ne+2) = size(a,2); ne = ne + 2
+        end subroutine
+        subroutine e3(a)
+          real, intent(in) :: a(:,:,:)
+          ext(ne+1) = size(a,1); ext(ne+2) = size(a,2); ext(ne+3) = size(a,3); ne = ne + 3
+        end subroutine
+        subroutine gin(a)
+          real, intent(in), target, contiguous :: a(..)
+          real, pointer :: p(:)
+          call c_f_pointer(c_loc(a), p, [size(a)])
+          call gpu_in_r(p, size(a), 'rrtmg_lw_arg')
+        end subroutine
+        subroutine fg(a)
+          real, intent(in), target, contiguous :: a(..)
+          real, pointer :: p(:)
+          call c_f_pointer(c_loc(a), p, [size(a)])
+          call gpu_forget_r(p, size(a))
+        end subroutine
+        subroutine chk(nm, a)
+          character(len=*), intent(in) :: nm
+          real, intent(in), target :: a(:,:)
+          call gpu_check2('rrtmg_lw', nm, a, 1, size(a,1), 1, size(a,2), 1, ncol, 1, size(a,2))
+        end subroutine
+      end subroutine rrtmg_lw_dispatch
+      end module rrtmg_lw_gpu
+#endif
 MODULE module_ra_rrtmg_lw
 
 use module_model_constants, only : cp
@@ -11539,6 +11806,10 @@ use parrrtm, only : nbndlw, ngptlw
 use rrtmg_lw_init, only: rrtmg_lw_ini
 use rrtmg_lw_rad, only: rrtmg_lw
 use mcica_subcol_gen_lw, only: mcica_subcol_lw
+#ifdef WRF_HIP
+use rrtmg_lw_gpu, only: rrtmg_lw_dispatch, mcica_lw_dispatch, mcica_decorr
+use module_gpu_state, only: gpu_kernel_on
+#endif
 
     real retab(95)
     data retab /                                                &
@@ -11833,6 +12104,19 @@ CONTAINS
 !ccc To add time-varying trace gases (CO2, N2O and CH4). Read the conc.  from file
 ! then interpolate to date of run.
       REAL(8)                                      :: co2, n2o, ch4, cfc11, cfc12
+#ifdef WRF_HIP
+! HIP: all columns of the tile are batched into one rrtmg_lw call (rrtmg_lw_dispatch)
+    logical :: lwbatch
+    integer :: ic, nbat
+    real, allocatable, dimension(:,:) :: b_play, b_plev, b_tlay, b_tlev, b_h2o, b_o3, b_co2, &
+         b_ch4, b_n2o, b_o2, b_cfc11, b_cfc12, b_cfc22, b_ccl4, b_emis, b_reic, b_relq, b_resn, &
+         b_uflx, b_dflx, b_hr, b_uflxc, b_dflxc, b_hrc, b_uflxcln, b_dflxcln
+    real, allocatable :: b_tsfc(:), b_cldf(:,:,:), b_tauc(:,:,:), b_ciwp(:,:,:), b_clwp(:,:,:), &
+         b_cswp(:,:,:), b_taua(:,:,:)
+    ! McICA generator inputs (the generator runs on the GPU for the whole batch)
+    real, allocatable :: r_cldf(:,:), r_ciwp(:,:), r_clwp(:,:), r_cswp(:,:), r_hgt(:,:), &
+         r_dec(:), r_tauc(:,:,:)
+#endif
 
 ! Set trace gas volume mixing ratios, 2005 values, IPCC (2007)
 ! cfc-22 (169 ppt)
@@ -11985,6 +12269,26 @@ CONTAINS
    END IF
 
 ! latitude loop
+#ifdef WRF_HIP
+   lwbatch = gpu_kernel_on('rrtmg_lw')
+   IF (lwbatch) THEN
+      nbat = (ite-its+1)*(jte-jts+1)
+      allocate(b_play(nbat,nlayers), b_tlay(nbat,nlayers), b_h2o(nbat,nlayers), b_o3(nbat,nlayers), &
+         b_co2(nbat,nlayers), b_ch4(nbat,nlayers), b_n2o(nbat,nlayers), b_o2(nbat,nlayers), &
+         b_cfc11(nbat,nlayers), b_cfc12(nbat,nlayers), b_cfc22(nbat,nlayers), b_ccl4(nbat,nlayers), &
+         b_reic(nbat,nlayers), b_relq(nbat,nlayers), b_resn(nbat,nlayers), b_hr(nbat,nlayers), &
+         b_hrc(nbat,nlayers), b_plev(nbat,nlayers+1), b_tlev(nbat,nlayers+1), b_uflx(nbat,nlayers+1), &
+         b_dflx(nbat,nlayers+1), b_uflxc(nbat,nlayers+1), b_dflxc(nbat,nlayers+1), &
+         b_uflxcln(nbat,nlayers+1), b_dflxcln(nbat,nlayers+1), b_emis(nbat,nbndlw), b_tsfc(nbat), &
+         b_cldf(ngptlw,nbat,nlayers), b_tauc(ngptlw,nbat,nlayers), b_ciwp(ngptlw,nbat,nlayers), &
+         b_clwp(ngptlw,nbat,nlayers), b_cswp(ngptlw,nbat,nlayers), b_taua(nbat,nlayers,nbndlw))
+      allocate(r_cldf(nbat,nlayers), r_ciwp(nbat,nlayers), r_clwp(nbat,nlayers), &
+         r_cswp(nbat,nlayers), r_hgt(nbat,nlayers), r_dec(nbat), r_tauc(nbndlw,nbat,nlayers))
+      b_uflx = 0.; b_dflx = 0.; b_hr = 0.; b_uflxc = 0.; b_dflxc = 0.; b_hrc = 0.
+      b_uflxcln = 0.; b_dflxcln = 0.
+      ic = 0
+   END IF
+#endif
   j_loop: do j = jts,jte
 
 ! longitude loop
@@ -12690,10 +12994,19 @@ CONTAINS
 
 ! Sub-column generator for McICA
          lat=xlat(i,j) !retrieve scalar latitude for column calculation
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+#ifdef WRF_HIP
+         IF (.NOT. lwbatch) &   ! batched: the generator runs on the GPU after the loop
+#endif
          call mcica_subcol_lw(iplon, ncol, nlay, icld, permuteseed, irng, play, &
                        cldfrac, ciwpth, clwpth, cswpth, rei, rel, res, taucld, &
                        hgt, idcor, juldat, lat, &
                        cldfmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, taucmcl)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_lw_mcica')
+#endif
 
 !--------------------------------------------------------------------------
 ! Aerosol optical depth, single scattering albedo and asymmetry parameter -czhao 03/2010
@@ -12766,6 +13079,25 @@ CONTAINS
 #endif
 
 ! Call RRTMG longwave radiation model
+#ifdef WRF_HIP
+         IF (lwbatch) THEN   ! gather this column; rrtmg_lw runs once after the loop
+            ic = ic + 1
+            b_play(ic,:) = play(1,:); b_plev(ic,:) = plev(1,:); b_tlay(ic,:) = tlay(1,:)
+            b_tlev(ic,:) = tlev(1,:); b_tsfc(ic) = tsfc(1); b_h2o(ic,:) = h2ovmr(1,:)
+            b_o3(ic,:) = o3vmr(1,:); b_co2(ic,:) = co2vmr(1,:); b_ch4(ic,:) = ch4vmr(1,:)
+            b_n2o(ic,:) = n2ovmr(1,:); b_o2(ic,:) = o2vmr(1,:); b_cfc11(ic,:) = cfc11vmr(1,:)
+            b_cfc12(ic,:) = cfc12vmr(1,:); b_cfc22(ic,:) = cfc22vmr(1,:); b_ccl4(ic,:) = ccl4vmr(1,:)
+            b_emis(ic,:) = emis(1,:); b_reic(ic,:) = rei(1,:); b_relq(ic,:) = rel(1,:)
+            b_resn(ic,:) = res(1,:); b_taua(ic,:,:) = tauaer(1,:,:)
+            r_cldf(ic,:) = cldfrac(1,:); r_ciwp(ic,:) = ciwpth(1,:); r_clwp(ic,:) = clwpth(1,:)
+            r_cswp(ic,:) = cswpth(1,:); r_hgt(ic,:) = hgt(1,:); r_tauc(:,ic,:) = taucld(:,1,:)
+            r_dec(ic) = mcica_decorr(idcor, juldat, lat)
+            CYCLE i_loop
+         END IF
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
          call rrtmg_lw &
             (ncol    ,nlay    ,icld    , &
              play    ,plev    ,tlay    ,tlev    ,tsfc    , & 
@@ -12776,6 +13108,9 @@ CONTAINS
              tauaer  , &
              uflx    ,dflx    ,hr      ,uflxc   ,dflxc,  hrc, &
              uflxcln ,dflxcln, calc_clean_atm_diag )
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_lw_core')
+#endif
 
 ! Output downard surface flux, and outgoing longwave flux and cloud forcing 
 ! at the top of atmosphere (W/m2)
@@ -12832,6 +13167,92 @@ CONTAINS
 !
       end do i_loop
    end do j_loop                                           
+#ifdef WRF_HIP
+   IF (lwbatch) THEN
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+      call mcica_lw_dispatch(nbat, nlay, icld, permuteseed, b_play, r_cldf, r_ciwp, r_clwp, &
+           r_cswp, r_tauc, r_hgt, r_dec, b_cldf, b_ciwp, b_clwp, b_cswp, b_tauc)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_lw_mcica')
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+      call rrtmg_lw_dispatch(nbat, nlay, icld, b_play, b_plev, b_tlay, b_tlev, b_tsfc, b_h2o, &
+           b_o3, b_co2, b_ch4, b_n2o, b_o2, b_cfc11, b_cfc12, b_cfc22, b_ccl4, b_emis, inflglw, &
+           iceflglw, liqflglw, b_cldf, b_tauc, b_ciwp, b_clwp, b_cswp, b_reic, b_relq, b_resn, &
+           b_taua, b_uflx, b_dflx, b_hr, b_uflxc, b_dflxc, b_hrc, b_uflxcln, b_dflxcln, &
+           calc_clean_atm_diag, mcica_dev=.true.)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_lw_core')
+#endif
+      ic = 0
+      do j = jts,jte
+      do i = its,ite
+         ic = ic + 1
+         uflx(1,:) = b_uflx(ic,:); dflx(1,:) = b_dflx(ic,:); uflxc(1,:) = b_uflxc(ic,:)
+         dflxc(1,:) = b_dflxc(ic,:); uflxcln(1,:) = b_uflxcln(ic,:); dflxcln(1,:) = b_dflxcln(ic,:)
+         hr(1,:) = b_hr(ic,:); hrc(1,:) = b_hrc(ic,:)
+
+! Output downard surface flux, and outgoing longwave flux and cloud forcing 
+! at the top of atmosphere (W/m2)
+         glw(i,j) = dflx(1,1)
+!         olr(i,j) = uflx(1,kte+2)
+!         lwcf(i,j) = uflxc(1,kte+2) - uflx(1,kte+2)
+! Steven Cavallo: Changed OLR to be valid at the top of atmosphere instead 
+! of top of model.  Dec 2010.
+         olr(i,j) = uflx(1,nlayers+1)
+         lwcf(i,j) = uflxc(1,nlayers+1) - uflx(1,nlayers+1)
+
+         if (present(lwupt)) then 
+! Output up and down toa fluxes for total and clear sky
+! nlayers+1 represents value at 0 mb
+            lwupt(i,j)     = uflx(1,nlayers+1)
+            lwuptc(i,j)    = uflxc(1,nlayers+1)
+            lwdnt(i,j)     = dflx(1,nlayers+1)
+            lwdntc(i,j)    = dflxc(1,nlayers+1)
+! Output up and down surface fluxes for total and clear sky
+            lwupb(i,j)     = uflx(1,1)
+            lwupbc(i,j)    = uflxc(1,1)
+            lwdnb(i,j)     = dflx(1,1)
+            lwdnbc(i,j)    = dflxc(1,1)
+			if(calc_clean_atm_diag .gt. 0)then
+! Output up and down toa fluxes for clean sky
+            	lwuptcln(i,j)  = uflxcln(1,nlayers+1)
+            	lwdntcln(i,j)  = dflxcln(1,nlayers+1)
+! Output up and down surface fluxes for clean sky
+            	lwupbcln(i,j)  = uflxcln(1,1)
+            	lwdnbcln(i,j)  = dflxcln(1,1)
+			end if
+         endif
+
+! Output up and down layer fluxes for total and clear sky.
+! Vertical ordering is from bottom to top in units of W m-2. 
+         if ( present (lwupflx) ) then
+         do k=kts,kte+2
+            lwupflx(i,k,j)  = uflx(1,k)
+            lwupflxc(i,k,j) = uflxc(1,k)
+            lwdnflx(i,k,j)  = dflx(1,k)
+            lwdnflxc(i,k,j) = dflxc(1,k)
+         enddo
+         endif
+
+! Output heating rate tendency; convert heating rate from K/d to K/s
+! Heating rate arrays are ordered vertically from bottom to top here. 
+         do k=kts,kte
+            tten1d(k) = hr(ncol,k)/86400.
+            rthratenlw(i,k,j) = tten1d(k)/pi3d(i,k,j)
+            tten1d(k) = hrc(ncol,k)/86400.
+            rthratenlwc(i,k,j) = tten1d(k)/pi3d(i,k,j)
+         enddo
+
+!
+      end do
+      end do
+   END IF
+#endif
 
 !-------------------------------------------------------------------
 

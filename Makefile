@@ -100,6 +100,7 @@ configcheck:
 
 
 framework_only : configcheck
+	@if [ -n "$(HIPCC)" ] ; then ( cd gpu ; $(MAKE) HIPCC="$(HIPCC)" HIPFLAGS="$(HIPFLAGS)" libwrfgpu.a ) || exit 1 ; fi
 	$(MAKE) MODULE_DIRS="$(ALL_MODULES)" ext
 	$(MAKE) MODULE_DIRS="$(ALL_MODULES)" toolsdir
 	/bin/rm -f main/libwrflib.a main/libwrflib.lib

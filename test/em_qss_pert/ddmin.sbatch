@@ -1,0 +1,1 @@
+../em_quarter_ss/ddmin.sbatch

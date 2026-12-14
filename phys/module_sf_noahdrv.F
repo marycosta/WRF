@@ -30,6 +30,12 @@ use mpas_atmphys_utilities, only: physics_error_fatal
 !-------------------------------
 
 !
+#if defined(WRF_HIP) && !defined(WRF_HYDRO) && !defined(mpas)
+! packed Noah tables for the HIP kernel (see noah_gpu_fill_tbl); 15*NLUS + 10*NSLTYPE + NSLOPE + 26
+  INTEGER, PARAMETER :: NOAH_GPU_NTBL = 15*NLUS + 10*NSLTYPE + NSLOPE + 26
+  REAL, SAVE, TARGET :: noah_gpu_tbl(NOAH_GPU_NTBL)
+#endif
+
 CONTAINS
 !
 !----------------------------------------------------------------
@@ -432,6 +438,7 @@ CONTAINS
       REAL  :: EMISSI
 
       REAL  :: SNCOVR,SNEQV,SNOWHK,CMC, CHK,TH2
+      LOGICAL :: noah_has_glacial
 
       REAL  :: SMCDRY,SMCMAX,SMCREF,SMCWLT,SNOMLT,SOILM,SOILW,Q1,T1
       REAL  :: SNOTIME1    ! LSTSNW1 INITIAL NUMBER OF TIMESTEPS SINCE LAST SNOWFALL
@@ -763,6 +770,32 @@ CONTAINS
      DO NS=1,NSOIL
      SLDPTH(NS)=DZS(NS)
      ENDDO
+
+#if defined(WRF_HIP) && !defined(WRF_HYDRO) && !defined(mpas)
+! GPU port: the default (non-urban, non-FASDAS, non-UA) path runs in noah_lsm_tile, whose
+! dispatcher may launch the HIP kernel (gpu/physics_noah.hip). Same arithmetic as the loop below.
+     IF ( SF_URBAN_PHYSICS == 0 .AND. fasdas == 0 .AND. .NOT. UA_PHYS ) THEN
+       CALL noah_gpu_fill_tbl()
+       noah_has_glacial = .FALSE.
+       DO J=jts,jte
+         DO I=its,ite
+           IF ( (XLAND(I,J)-1.5) < 0. .AND. XICE(I,J) < XICE_THRESHOLD .AND. IVGTYP(I,J) == ISICE ) &
+             noah_has_glacial = .TRUE.
+         ENDDO
+       ENDDO
+       CALL noah_lsm_tile(DZ8W,QV3D,P8W3D,T3D,TSK,HFX,QFX,LH,GRDFLX,QGH,SWDOWN,GLW,     &
+              SMSTAV,SMSTOT,SFCRUNOFF,UDRUNOFF,IVGTYP,ISLTYP,ISURBAN,ISICE,VEGFRA,       &
+              ALBEDO,ALBBCK,ZNT,Z0,TMN,XLAND,XICE,EMISS,EMBCK,SNOWC,QSFC,RAINBL,         &
+              num_soil_layers,DT,DZS,ITIMESTEP,SMOIS,TSLB,SNOW,CANWAT,CHS,CHS2,CQS2,     &
+              SR,CHKLOWQ,LAI,QZ0,myj,frpcpn,SH2O,SNOWH,SNOALB,SHDMIN,SHDMAX,SNOTIME,     &
+              ACSNOM,ACSNOW,SNOPCX,POTEVP,SMCREL,XICE_THRESHOLD,RDLAI2D,USEMONALB,RIB,   &
+              NOAHRES,opt_thcnd,flx4_2d,fvb_2d,fbur_2d,fgsn_2d,noah_has_glacial,         &
+              noah_gpu_tbl,                                                              &
+              ids,ide, jds,jde, kds,kde, ims,ime, jms,jme, kms,kme, its,ite, jts,jte, kts,kte, &
+              IRR_CHAN,RC2,XLAI2)
+       RETURN
+     ENDIF
+#endif
 
      JLOOP : DO J=jts,jte
 
@@ -1815,6 +1848,975 @@ CONTAINS
 
 !------------------------------------------------------
    END SUBROUTINE lsm
+
+#if defined(WRF_HIP) && !defined(WRF_HYDRO) && !defined(mpas)
+!------------------------------------------------------------------
+! WRF HIP port. Noah parameter tables packed for the GPU kernel (gpu/physics_noah.hip); the
+! layout must match NOAH_T_* there. Filled from module_sf_noahlsm before every noah_lsm_tile call.
+!------------------------------------------------------------------
+   SUBROUTINE noah_gpu_fill_tbl()
+      USE module_sf_noahlsm, only: LCZ_1,LCZ_2,LCZ_3,LCZ_4,LCZ_5,LCZ_6,LCZ_7,LCZ_8,LCZ_9,LCZ_10,LCZ_11
+      IMPLICIT NONE
+      INTEGER :: v, b
+      DO v = 1, NLUS
+         noah_gpu_tbl(        v) = REAL(NROTBL(v))
+         noah_gpu_tbl(  NLUS+v) = SNUPTBL(v)
+         noah_gpu_tbl(2*NLUS+v) = RSTBL(v)
+         noah_gpu_tbl(3*NLUS+v) = RGLTBL(v)
+         noah_gpu_tbl(4*NLUS+v) = HSTBL(v)
+         noah_gpu_tbl(5*NLUS+v) = EMISSMINTBL(v)
+         noah_gpu_tbl(6*NLUS+v) = EMISSMAXTBL(v)
+         noah_gpu_tbl(7*NLUS+v) = LAIMINTBL(v)
+         noah_gpu_tbl(8*NLUS+v) = LAIMAXTBL(v)
+         noah_gpu_tbl(9*NLUS+v) = Z0MINTBL(v)
+         noah_gpu_tbl(10*NLUS+v) = Z0MAXTBL(v)
+         noah_gpu_tbl(11*NLUS+v) = ALBEDOMINTBL(v)
+         noah_gpu_tbl(12*NLUS+v) = ALBEDOMAXTBL(v)
+         noah_gpu_tbl(13*NLUS+v) = ZTOPVTBL(v)
+         noah_gpu_tbl(14*NLUS+v) = ZBOTVTBL(v)
+      ENDDO
+      b = 15*NLUS
+      DO v = 1, NSLTYPE
+         noah_gpu_tbl(b+          v) = BB(v)
+         noah_gpu_tbl(b+  NSLTYPE+v) = DRYSMC(v)
+         noah_gpu_tbl(b+2*NSLTYPE+v) = F11(v)
+         noah_gpu_tbl(b+3*NSLTYPE+v) = MAXSMC(v)
+         noah_gpu_tbl(b+4*NSLTYPE+v) = REFSMC(v)
+         noah_gpu_tbl(b+5*NSLTYPE+v) = SATPSI(v)
+         noah_gpu_tbl(b+6*NSLTYPE+v) = SATDK(v)
+         noah_gpu_tbl(b+7*NSLTYPE+v) = SATDW(v)
+         noah_gpu_tbl(b+8*NSLTYPE+v) = WLTSMC(v)
+         noah_gpu_tbl(b+9*NSLTYPE+v) = QTZ(v)
+      ENDDO
+      b = b + 10*NSLTYPE
+      DO v = 1, NSLOPE
+         noah_gpu_tbl(b+v) = SLOPE_DATA(v)
+      ENDDO
+      b = b + NSLOPE
+      noah_gpu_tbl(b+1:b+26) = (/ CSOIL_DATA, ZBOT_DATA, SALP_DATA, SBETA_DATA, REFDK_DATA,     &
+           FRZK_DATA, FXEXP_DATA, REFKDT_DATA, CZIL_DATA, LVCOEF_DATA, TOPT_DATA, CMCMAX_DATA, &
+           CFACTR_DATA, RSMAX_DATA, REAL(BARE), REAL(LCZ_1), REAL(LCZ_2), REAL(LCZ_3),         &
+           REAL(LCZ_4), REAL(LCZ_5), REAL(LCZ_6), REAL(LCZ_7), REAL(LCZ_8), REAL(LCZ_9),       &
+           REAL(LCZ_10), REAL(LCZ_11) /)
+   END SUBROUTINE noah_gpu_fill_tbl
+
+!------------------------------------------------------------------
+! WRF HIP port: the per-point work of lsm for SF_URBAN_PHYSICS=0, fasdas=0, UA_PHYS=.false.
+! (statements copied from lsm, urban/FASDAS/hydro branches removed). The tables argument is
+! only read by the HIP kernel; the CPU path uses module_sf_noahlsm directly, as lsm does.
+!------------------------------------------------------------------
+!=== BEGIN GPU DISPATCH noah_lsm_tile (generated by gpu/tools/gen_dispatch.py; do not edit) ===
+SUBROUTINE noah_lsm_tile (dz8w, qv3d, p8w3d, t3d, tsk, hfx, qfx, lh, grdflx, qgh, swdown, &
+     glw, smstav, smstot, sfcrunoff, udrunoff, ivgtyp, isltyp, isurban, isice, vegfra, &
+     albedo, albbck, znt, z0, tmn, xland, xice, emiss, embck, snowc, qsfc, rainbl, &
+     num_soil_layers, dt, dzs, itimestep, smois, tslb, snow, canwat, chs, chs2, cqs2, sr, &
+     chklowq, lai, qz0, myj, frpcpn, sh2o, snowh, snoalb, shdmin, shdmax, snotime, acsnom, &
+     acsnow, snopcx, potevp, smcrel, xice_threshold, rdlai2d, usemonalb, rib, noahres, &
+     opt_thcnd, flx4_2d, fvb_2d, fbur_2d, fgsn_2d, has_glacial, noahtbl, ids, ide, jds, &
+     jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte, irr_chan, &
+     rc2, xlai2)
+#ifdef WRF_HIP
+  USE module_gpu_state
+#endif
+  IMPLICIT NONE
+  INTEGER, INTENT(IN) :: isurban
+  INTEGER, INTENT(IN) :: isice
+  INTEGER, INTENT(IN) :: num_soil_layers
+  INTEGER, INTENT(IN) :: itimestep
+  INTEGER, INTENT(IN) :: opt_thcnd
+  INTEGER, INTENT(IN) :: ids
+  INTEGER, INTENT(IN) :: ide
+  INTEGER, INTENT(IN) :: jds
+  INTEGER, INTENT(IN) :: jde
+  INTEGER, INTENT(IN) :: kds
+  INTEGER, INTENT(IN) :: kde
+  INTEGER, INTENT(IN) :: ims
+  INTEGER, INTENT(IN) :: ime
+  INTEGER, INTENT(IN) :: jms
+  INTEGER, INTENT(IN) :: jme
+  INTEGER, INTENT(IN) :: kms
+  INTEGER, INTENT(IN) :: kme
+  INTEGER, INTENT(IN) :: its
+  INTEGER, INTENT(IN) :: ite
+  INTEGER, INTENT(IN) :: jts
+  INTEGER, INTENT(IN) :: jte
+  INTEGER, INTENT(IN) :: kts
+  INTEGER, INTENT(IN) :: kte
+  REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(IN) :: dz8w
+  REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(IN) :: qv3d
+  REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(IN) :: p8w3d
+  REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(IN) :: t3d
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: tsk
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: hfx
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: qfx
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: lh
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: grdflx
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: qgh
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: swdown
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: glw
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: smstav
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: smstot
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: sfcrunoff
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: udrunoff
+  INTEGER, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: ivgtyp
+  INTEGER, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: isltyp
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: vegfra
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: albedo
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: albbck
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: znt
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: z0
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: tmn
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: xland
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: xice
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: emiss
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: embck
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: snowc
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: qsfc
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: rainbl
+  REAL, INTENT(IN) :: dt
+  REAL, DIMENSION(1:num_soil_layers), INTENT(IN) :: dzs
+  REAL, DIMENSION(ims:ime,1:num_soil_layers,jms:jme), INTENT(INOUT) :: smois
+  REAL, DIMENSION(ims:ime,1:num_soil_layers,jms:jme), INTENT(INOUT) :: tslb
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: snow
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: canwat
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: chs
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: chs2
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: cqs2
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: sr
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: chklowq
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: lai
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: qz0
+  LOGICAL, INTENT(IN) :: myj
+  LOGICAL, INTENT(IN) :: frpcpn
+  REAL, DIMENSION(ims:ime,1:num_soil_layers,jms:jme), INTENT(INOUT) :: sh2o
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: snowh
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: snoalb
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: shdmin
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: shdmax
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: snotime
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: acsnom
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: acsnow
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: snopcx
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: potevp
+  REAL, DIMENSION(ims:ime,1:num_soil_layers,jms:jme), INTENT(OUT) :: smcrel
+  REAL, INTENT(IN) :: xice_threshold
+  LOGICAL, INTENT(IN) :: rdlai2d
+  LOGICAL, INTENT(IN) :: usemonalb
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(INOUT) :: rib
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: noahres
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: flx4_2d
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: fvb_2d
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: fbur_2d
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT) :: fgsn_2d
+  LOGICAL, INTENT(IN) :: has_glacial
+  REAL, DIMENSION(1:NOAH_GPU_NTBL), INTENT(IN) :: noahtbl
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN), OPTIONAL :: irr_chan
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT), OPTIONAL :: rc2
+  REAL, DIMENSION(ims:ime,jms:jme), INTENT(OUT), OPTIONAL :: xlai2
+#ifdef WRF_HIP
+  INTERFACE
+    SUBROUTINE noah_lsm_tile_hip (dz8w, qv3d, p8w3d, t3d, tsk, hfx, qfx, lh, grdflx, qgh, &
+     swdown, glw, smstav, smstot, sfcrunoff, udrunoff, ivgtyp, isltyp, isurban, isice, &
+     vegfra, albedo, albbck, znt, z0, tmn, xland, xice, emiss, embck, snowc, qsfc, rainbl, &
+     num_soil_layers, dt, dzs, itimestep, smois, tslb, snow, canwat, chs, chs2, cqs2, sr, &
+     chklowq, lai, qz0, myj, frpcpn, sh2o, snowh, snoalb, shdmin, shdmax, snotime, acsnom, &
+     acsnow, snopcx, potevp, smcrel, xice_threshold, rdlai2d, usemonalb, rib, noahres, &
+     opt_thcnd, flx4_2d, fvb_2d, fbur_2d, fgsn_2d, has_glacial, noahtbl, irr_chan, rc2, &
+     xlai2, d) BIND(C, NAME='noah_lsm_tile_hip')
+      IMPORT :: gpu_dims
+      REAL :: dz8w(*)
+      REAL :: qv3d(*)
+      REAL :: p8w3d(*)
+      REAL :: t3d(*)
+      REAL :: tsk(*)
+      REAL :: hfx(*)
+      REAL :: qfx(*)
+      REAL :: lh(*)
+      REAL :: grdflx(*)
+      REAL :: qgh(*)
+      REAL :: swdown(*)
+      REAL :: glw(*)
+      REAL :: smstav(*)
+      REAL :: smstot(*)
+      REAL :: sfcrunoff(*)
+      REAL :: udrunoff(*)
+      INTEGER :: ivgtyp(*)
+      INTEGER :: isltyp(*)
+      INTEGER :: isurban
+      INTEGER :: isice
+      REAL :: vegfra(*)
+      REAL :: albedo(*)
+      REAL :: albbck(*)
+      REAL :: znt(*)
+      REAL :: z0(*)
+      REAL :: tmn(*)
+      REAL :: xland(*)
+      REAL :: xice(*)
+      REAL :: emiss(*)
+      REAL :: embck(*)
+      REAL :: snowc(*)
+      REAL :: qsfc(*)
+      REAL :: rainbl(*)
+      INTEGER :: num_soil_layers
+      REAL :: dt
+      REAL :: dzs(*)
+      INTEGER :: itimestep
+      REAL :: smois(*)
+      REAL :: tslb(*)
+      REAL :: snow(*)
+      REAL :: canwat(*)
+      REAL :: chs(*)
+      REAL :: chs2(*)
+      REAL :: cqs2(*)
+      REAL :: sr(*)
+      REAL :: chklowq(*)
+      REAL :: lai(*)
+      REAL :: qz0(*)
+      LOGICAL :: myj
+      LOGICAL :: frpcpn
+      REAL :: sh2o(*)
+      REAL :: snowh(*)
+      REAL :: snoalb(*)
+      REAL :: shdmin(*)
+      REAL :: shdmax(*)
+      REAL :: snotime(*)
+      REAL :: acsnom(*)
+      REAL :: acsnow(*)
+      REAL :: snopcx(*)
+      REAL :: potevp(*)
+      REAL :: smcrel(*)
+      REAL :: xice_threshold
+      LOGICAL :: rdlai2d
+      LOGICAL :: usemonalb
+      REAL :: rib(*)
+      REAL :: noahres(*)
+      INTEGER :: opt_thcnd
+      REAL :: flx4_2d(*)
+      REAL :: fvb_2d(*)
+      REAL :: fbur_2d(*)
+      REAL :: fgsn_2d(*)
+      LOGICAL :: has_glacial
+      REAL :: noahtbl(*)
+      REAL, OPTIONAL :: irr_chan(*)
+      REAL, OPTIONAL :: rc2(*)
+      REAL, OPTIONAL :: xlai2(*)
+      TYPE(gpu_dims) :: d
+    END SUBROUTINE
+  END INTERFACE
+  TYPE(gpu_dims) :: d
+  INTEGER :: ie, je, ke
+  LOGICAL :: gon
+  CHARACTER(LEN=*), PARAMETER :: kn = 'noah_lsm_tile'
+#ifdef WRF_HIP
+  CALL wrf_tic()
+#endif
+  ie = MIN(ite,ide-1) ; je = MIN(jte,jde-1) ; ke = MIN(kte,kde-1)
+  gon = gpu_kernel_on(kn)
+  IF ( gon ) gon = ( .NOT. has_glacial .AND. num_soil_layers == 4 )
+  IF ( gon ) THEN
+    CALL gpu_dims_set(d, ids,ide, jds,jde, kds,kde, ims,ime, jms,jme, kms,kme, &
+                         its,ite, jts,jte, kts,kte)
+    IF ( wrf_gpu_mode == GPU_SHADOW ) THEN
+      CALL gpu_in_r(dz8w, SIZE(dz8w), 'dz8w')
+      CALL gpu_in_r(qv3d, SIZE(qv3d), 'qv3d')
+      CALL gpu_in_r(p8w3d, SIZE(p8w3d), 'p8w3d')
+      CALL gpu_in_r(t3d, SIZE(t3d), 't3d')
+      CALL gpu_in_r(tsk, SIZE(tsk), 'tsk')
+      CALL gpu_in_r(hfx, SIZE(hfx), 'hfx')
+      CALL gpu_in_r(qfx, SIZE(qfx), 'qfx')
+      CALL gpu_in_r(lh, SIZE(lh), 'lh')
+      CALL gpu_in_r(grdflx, SIZE(grdflx), 'grdflx')
+      CALL gpu_in_r(qgh, SIZE(qgh), 'qgh')
+      CALL gpu_in_r(swdown, SIZE(swdown), 'swdown')
+      CALL gpu_in_r(glw, SIZE(glw), 'glw')
+      CALL gpu_in_r(smstav, SIZE(smstav), 'smstav')
+      CALL gpu_in_r(smstot, SIZE(smstot), 'smstot')
+      CALL gpu_in_r(sfcrunoff, SIZE(sfcrunoff), 'sfcrunoff')
+      CALL gpu_in_r(udrunoff, SIZE(udrunoff), 'udrunoff')
+      CALL gpu_in_i(ivgtyp, SIZE(ivgtyp), 'ivgtyp')
+      CALL gpu_in_i(isltyp, SIZE(isltyp), 'isltyp')
+      CALL gpu_in_r(vegfra, SIZE(vegfra), 'vegfra')
+      CALL gpu_in_r(albedo, SIZE(albedo), 'albedo')
+      CALL gpu_in_r(albbck, SIZE(albbck), 'albbck')
+      CALL gpu_in_r(znt, SIZE(znt), 'znt')
+      CALL gpu_in_r(z0, SIZE(z0), 'z0')
+      CALL gpu_in_r(tmn, SIZE(tmn), 'tmn')
+      CALL gpu_in_r(xland, SIZE(xland), 'xland')
+      CALL gpu_in_r(xice, SIZE(xice), 'xice')
+      CALL gpu_in_r(emiss, SIZE(emiss), 'emiss')
+      CALL gpu_in_r(embck, SIZE(embck), 'embck')
+      CALL gpu_in_r(snowc, SIZE(snowc), 'snowc')
+      CALL gpu_in_r(qsfc, SIZE(qsfc), 'qsfc')
+      CALL gpu_in_r(rainbl, SIZE(rainbl), 'rainbl')
+      CALL gpu_in_r(dzs, SIZE(dzs), 'dzs')
+      CALL gpu_in_r(smois, SIZE(smois), 'smois')
+      CALL gpu_in_r(tslb, SIZE(tslb), 'tslb')
+      CALL gpu_in_r(snow, SIZE(snow), 'snow')
+      CALL gpu_in_r(canwat, SIZE(canwat), 'canwat')
+      CALL gpu_in_r(chs, SIZE(chs), 'chs')
+      CALL gpu_in_r(chs2, SIZE(chs2), 'chs2')
+      CALL gpu_in_r(cqs2, SIZE(cqs2), 'cqs2')
+      CALL gpu_in_r(sr, SIZE(sr), 'sr')
+      CALL gpu_in_r(chklowq, SIZE(chklowq), 'chklowq')
+      CALL gpu_in_r(lai, SIZE(lai), 'lai')
+      CALL gpu_in_r(qz0, SIZE(qz0), 'qz0')
+      CALL gpu_in_r(sh2o, SIZE(sh2o), 'sh2o')
+      CALL gpu_in_r(snowh, SIZE(snowh), 'snowh')
+      CALL gpu_in_r(snoalb, SIZE(snoalb), 'snoalb')
+      CALL gpu_in_r(shdmin, SIZE(shdmin), 'shdmin')
+      CALL gpu_in_r(shdmax, SIZE(shdmax), 'shdmax')
+      CALL gpu_in_r(snotime, SIZE(snotime), 'snotime')
+      CALL gpu_in_r(acsnom, SIZE(acsnom), 'acsnom')
+      CALL gpu_in_r(acsnow, SIZE(acsnow), 'acsnow')
+      CALL gpu_in_r(snopcx, SIZE(snopcx), 'snopcx')
+      CALL gpu_in_r(potevp, SIZE(potevp), 'potevp')
+      CALL gpu_in_r(smcrel, SIZE(smcrel), 'smcrel')
+      CALL gpu_in_r(rib, SIZE(rib), 'rib')
+      CALL gpu_in_r(noahres, SIZE(noahres), 'noahres')
+      CALL gpu_in_r(flx4_2d, SIZE(flx4_2d), 'flx4_2d')
+      CALL gpu_in_r(fvb_2d, SIZE(fvb_2d), 'fvb_2d')
+      CALL gpu_in_r(fbur_2d, SIZE(fbur_2d), 'fbur_2d')
+      CALL gpu_in_r(fgsn_2d, SIZE(fgsn_2d), 'fgsn_2d')
+      CALL gpu_in_r(noahtbl, SIZE(noahtbl), 'noahtbl')
+      IF ( PRESENT(irr_chan) ) CALL gpu_in_r(irr_chan, SIZE(irr_chan), 'irr_chan')
+      IF ( PRESENT(rc2) ) CALL gpu_in_r(rc2, SIZE(rc2), 'rc2')
+      IF ( PRESENT(xlai2) ) CALL gpu_in_r(xlai2, SIZE(xlai2), 'xlai2')
+    ELSE   ! resident: present-or-copyin, outputs become device-dirty
+      CALL gpu_acquire_r(dz8w, SIZE(dz8w), 'dz8w', 0)
+      CALL gpu_acquire_r(qv3d, SIZE(qv3d), 'qv3d', 0)
+      CALL gpu_acquire_r(p8w3d, SIZE(p8w3d), 'p8w3d', 0)
+      CALL gpu_acquire_r(t3d, SIZE(t3d), 't3d', 0)
+      CALL gpu_acquire_r(tsk, SIZE(tsk), 'tsk', 1)
+      CALL gpu_acquire_r(hfx, SIZE(hfx), 'hfx', 1)
+      CALL gpu_acquire_r(qfx, SIZE(qfx), 'qfx', 1)
+      CALL gpu_acquire_r(lh, SIZE(lh), 'lh', 1)
+      CALL gpu_acquire_r(grdflx, SIZE(grdflx), 'grdflx', 1)
+      CALL gpu_acquire_r(qgh, SIZE(qgh), 'qgh', 0)
+      CALL gpu_acquire_r(swdown, SIZE(swdown), 'swdown', 0)
+      CALL gpu_acquire_r(glw, SIZE(glw), 'glw', 0)
+      CALL gpu_acquire_r(smstav, SIZE(smstav), 'smstav', 1)
+      CALL gpu_acquire_r(smstot, SIZE(smstot), 'smstot', 1)
+      CALL gpu_acquire_r(sfcrunoff, SIZE(sfcrunoff), 'sfcrunoff', 1)
+      CALL gpu_acquire_r(udrunoff, SIZE(udrunoff), 'udrunoff', 1)
+      CALL gpu_acquire_i(ivgtyp, SIZE(ivgtyp), 'ivgtyp', 0)
+      CALL gpu_acquire_i(isltyp, SIZE(isltyp), 'isltyp', 0)
+      CALL gpu_acquire_r(vegfra, SIZE(vegfra), 'vegfra', 0)
+      CALL gpu_acquire_r(albedo, SIZE(albedo), 'albedo', 1)
+      CALL gpu_acquire_r(albbck, SIZE(albbck), 'albbck', 1)
+      CALL gpu_acquire_r(znt, SIZE(znt), 'znt', 1)
+      CALL gpu_acquire_r(z0, SIZE(z0), 'z0', 1)
+      CALL gpu_acquire_r(tmn, SIZE(tmn), 'tmn', 0)
+      CALL gpu_acquire_r(xland, SIZE(xland), 'xland', 0)
+      CALL gpu_acquire_r(xice, SIZE(xice), 'xice', 0)
+      CALL gpu_acquire_r(emiss, SIZE(emiss), 'emiss', 1)
+      CALL gpu_acquire_r(embck, SIZE(embck), 'embck', 0)
+      CALL gpu_acquire_r(snowc, SIZE(snowc), 'snowc', 1)
+      CALL gpu_acquire_r(qsfc, SIZE(qsfc), 'qsfc', 1)
+      CALL gpu_acquire_r(rainbl, SIZE(rainbl), 'rainbl', 0)
+      CALL gpu_acquire_r(dzs, SIZE(dzs), 'dzs', 0)
+      CALL gpu_acquire_r(smois, SIZE(smois), 'smois', 1)
+      CALL gpu_acquire_r(tslb, SIZE(tslb), 'tslb', 1)
+      CALL gpu_acquire_r(snow, SIZE(snow), 'snow', 1)
+      CALL gpu_acquire_r(canwat, SIZE(canwat), 'canwat', 1)
+      CALL gpu_acquire_r(chs, SIZE(chs), 'chs', 0)
+      CALL gpu_acquire_r(chs2, SIZE(chs2), 'chs2', 1)
+      CALL gpu_acquire_r(cqs2, SIZE(cqs2), 'cqs2', 0)
+      CALL gpu_acquire_r(sr, SIZE(sr), 'sr', 0)
+      CALL gpu_acquire_r(chklowq, SIZE(chklowq), 'chklowq', 1)
+      CALL gpu_acquire_r(lai, SIZE(lai), 'lai', 1)
+      CALL gpu_acquire_r(qz0, SIZE(qz0), 'qz0', 0)
+      CALL gpu_acquire_r(sh2o, SIZE(sh2o), 'sh2o', 1)
+      CALL gpu_acquire_r(snowh, SIZE(snowh), 'snowh', 1)
+      CALL gpu_acquire_r(snoalb, SIZE(snoalb), 'snoalb', 0)
+      CALL gpu_acquire_r(shdmin, SIZE(shdmin), 'shdmin', 0)
+      CALL gpu_acquire_r(shdmax, SIZE(shdmax), 'shdmax', 0)
+      CALL gpu_acquire_r(snotime, SIZE(snotime), 'snotime', 1)
+      CALL gpu_acquire_r(acsnom, SIZE(acsnom), 'acsnom', 1)
+      CALL gpu_acquire_r(acsnow, SIZE(acsnow), 'acsnow', 1)
+      CALL gpu_acquire_r(snopcx, SIZE(snopcx), 'snopcx', 1)
+      CALL gpu_acquire_r(potevp, SIZE(potevp), 'potevp', 1)
+      CALL gpu_acquire_r(smcrel, SIZE(smcrel), 'smcrel', 1)
+      CALL gpu_acquire_r(rib, SIZE(rib), 'rib', 1)
+      CALL gpu_acquire_r(noahres, SIZE(noahres), 'noahres', 1)
+      CALL gpu_acquire_r(flx4_2d, SIZE(flx4_2d), 'flx4_2d', 1)
+      CALL gpu_acquire_r(fvb_2d, SIZE(fvb_2d), 'fvb_2d', 1)
+      CALL gpu_acquire_r(fbur_2d, SIZE(fbur_2d), 'fbur_2d', 1)
+      CALL gpu_acquire_r(fgsn_2d, SIZE(fgsn_2d), 'fgsn_2d', 1)
+      CALL gpu_acquire_r(noahtbl, SIZE(noahtbl), 'noahtbl', 0)
+      IF ( PRESENT(irr_chan) ) CALL gpu_acquire_r(irr_chan, SIZE(irr_chan), 'irr_chan', 0)
+      IF ( PRESENT(rc2) ) CALL gpu_acquire_r(rc2, SIZE(rc2), 'rc2', 1)
+      IF ( PRESENT(xlai2) ) CALL gpu_acquire_r(xlai2, SIZE(xlai2), 'xlai2', 1)
+    END IF
+    CALL noah_lsm_tile_hip(dz8w, qv3d, p8w3d, t3d, tsk, hfx, qfx, lh, grdflx, qgh, swdown, &
+         glw, smstav, smstot, sfcrunoff, udrunoff, ivgtyp, isltyp, isurban, isice, vegfra, &
+         albedo, albbck, znt, z0, tmn, xland, xice, emiss, embck, snowc, qsfc, rainbl, &
+         num_soil_layers, dt, dzs, itimestep, smois, tslb, snow, canwat, chs, chs2, cqs2, &
+         sr, chklowq, lai, qz0, myj, frpcpn, sh2o, snowh, snoalb, shdmin, shdmax, snotime, &
+         acsnom, acsnow, snopcx, potevp, smcrel, xice_threshold, rdlai2d, usemonalb, rib, &
+         noahres, opt_thcnd, flx4_2d, fvb_2d, fbur_2d, fgsn_2d, has_glacial, noahtbl, &
+         irr_chan, rc2, xlai2, d)
+    IF ( wrf_gpu_mode == GPU_RESIDENT ) THEN
+      CALL gpu_site('post_noah_lsm_tile')
+      CALL gpu_release_r(dz8w, SIZE(dz8w))
+      CALL gpu_release_r(qv3d, SIZE(qv3d))
+      CALL gpu_release_r(p8w3d, SIZE(p8w3d))
+      CALL gpu_release_r(t3d, SIZE(t3d))
+      CALL gpu_release_r(tsk, SIZE(tsk))
+      CALL gpu_release_r(hfx, SIZE(hfx))
+      CALL gpu_release_r(qfx, SIZE(qfx))
+      CALL gpu_release_r(lh, SIZE(lh))
+      CALL gpu_release_r(grdflx, SIZE(grdflx))
+      CALL gpu_release_r(qgh, SIZE(qgh))
+      CALL gpu_release_r(swdown, SIZE(swdown))
+      CALL gpu_release_r(glw, SIZE(glw))
+      CALL gpu_release_r(smstav, SIZE(smstav))
+      CALL gpu_release_r(smstot, SIZE(smstot))
+      CALL gpu_release_r(sfcrunoff, SIZE(sfcrunoff))
+      CALL gpu_release_r(udrunoff, SIZE(udrunoff))
+      CALL gpu_release_i(ivgtyp, SIZE(ivgtyp))
+      CALL gpu_release_i(isltyp, SIZE(isltyp))
+      CALL gpu_release_r(vegfra, SIZE(vegfra))
+      CALL gpu_release_r(albedo, SIZE(albedo))
+      CALL gpu_release_r(albbck, SIZE(albbck))
+      CALL gpu_release_r(znt, SIZE(znt))
+      CALL gpu_release_r(z0, SIZE(z0))
+      CALL gpu_release_r(tmn, SIZE(tmn))
+      CALL gpu_release_r(xland, SIZE(xland))
+      CALL gpu_release_r(xice, SIZE(xice))
+      CALL gpu_release_r(emiss, SIZE(emiss))
+      CALL gpu_release_r(embck, SIZE(embck))
+      CALL gpu_release_r(snowc, SIZE(snowc))
+      CALL gpu_release_r(qsfc, SIZE(qsfc))
+      CALL gpu_release_r(rainbl, SIZE(rainbl))
+      CALL gpu_release_r(dzs, SIZE(dzs))
+      CALL gpu_release_r(smois, SIZE(smois))
+      CALL gpu_release_r(tslb, SIZE(tslb))
+      CALL gpu_release_r(snow, SIZE(snow))
+      CALL gpu_release_r(canwat, SIZE(canwat))
+      CALL gpu_release_r(chs, SIZE(chs))
+      CALL gpu_release_r(chs2, SIZE(chs2))
+      CALL gpu_release_r(cqs2, SIZE(cqs2))
+      CALL gpu_release_r(sr, SIZE(sr))
+      CALL gpu_release_r(chklowq, SIZE(chklowq))
+      CALL gpu_release_r(lai, SIZE(lai))
+      CALL gpu_release_r(qz0, SIZE(qz0))
+      CALL gpu_release_r(sh2o, SIZE(sh2o))
+      CALL gpu_release_r(snowh, SIZE(snowh))
+      CALL gpu_release_r(snoalb, SIZE(snoalb))
+      CALL gpu_release_r(shdmin, SIZE(shdmin))
+      CALL gpu_release_r(shdmax, SIZE(shdmax))
+      CALL gpu_release_r(snotime, SIZE(snotime))
+      CALL gpu_release_r(acsnom, SIZE(acsnom))
+      CALL gpu_release_r(acsnow, SIZE(acsnow))
+      CALL gpu_release_r(snopcx, SIZE(snopcx))
+      CALL gpu_release_r(potevp, SIZE(potevp))
+      CALL gpu_release_r(smcrel, SIZE(smcrel))
+      CALL gpu_release_r(rib, SIZE(rib))
+      CALL gpu_release_r(noahres, SIZE(noahres))
+      CALL gpu_release_r(flx4_2d, SIZE(flx4_2d))
+      CALL gpu_release_r(fvb_2d, SIZE(fvb_2d))
+      CALL gpu_release_r(fbur_2d, SIZE(fbur_2d))
+      CALL gpu_release_r(fgsn_2d, SIZE(fgsn_2d))
+      CALL gpu_release_r(noahtbl, SIZE(noahtbl))
+      IF ( PRESENT(irr_chan) ) CALL gpu_release_r(irr_chan, SIZE(irr_chan))
+      IF ( PRESENT(rc2) ) CALL gpu_release_r(rc2, SIZE(rc2))
+      IF ( PRESENT(xlai2) ) CALL gpu_release_r(xlai2, SIZE(xlai2))
+      CALL gpu_call_end   ! flushes to host unless inside a residency region
+      GO TO 9999
+    END IF
+    CALL gpu_sync   ! host inputs must not change before the async copies finish
+  ELSE IF ( wrf_gpu_mode == GPU_RESIDENT ) THEN   ! kernel disabled: host fallback
+    CALL gpu_site('fb_noah_lsm_tile')
+    CALL gpu_host_read_r(dz8w, SIZE(dz8w))
+    CALL gpu_host_read_r(qv3d, SIZE(qv3d))
+    CALL gpu_host_read_r(p8w3d, SIZE(p8w3d))
+    CALL gpu_host_read_r(t3d, SIZE(t3d))
+    CALL gpu_host_read_r(tsk, SIZE(tsk))
+    CALL gpu_host_read_r(hfx, SIZE(hfx))
+    CALL gpu_host_read_r(qfx, SIZE(qfx))
+    CALL gpu_host_read_r(lh, SIZE(lh))
+    CALL gpu_host_read_r(grdflx, SIZE(grdflx))
+    CALL gpu_host_read_r(qgh, SIZE(qgh))
+    CALL gpu_host_read_r(swdown, SIZE(swdown))
+    CALL gpu_host_read_r(glw, SIZE(glw))
+    CALL gpu_host_read_r(smstav, SIZE(smstav))
+    CALL gpu_host_read_r(smstot, SIZE(smstot))
+    CALL gpu_host_read_r(sfcrunoff, SIZE(sfcrunoff))
+    CALL gpu_host_read_r(udrunoff, SIZE(udrunoff))
+    CALL gpu_host_read_i(ivgtyp, SIZE(ivgtyp))
+    CALL gpu_host_read_i(isltyp, SIZE(isltyp))
+    CALL gpu_host_read_r(vegfra, SIZE(vegfra))
+    CALL gpu_host_read_r(albedo, SIZE(albedo))
+    CALL gpu_host_read_r(albbck, SIZE(albbck))
+    CALL gpu_host_read_r(znt, SIZE(znt))
+    CALL gpu_host_read_r(z0, SIZE(z0))
+    CALL gpu_host_read_r(tmn, SIZE(tmn))
+    CALL gpu_host_read_r(xland, SIZE(xland))
+    CALL gpu_host_read_r(xice, SIZE(xice))
+    CALL gpu_host_read_r(emiss, SIZE(emiss))
+    CALL gpu_host_read_r(embck, SIZE(embck))
+    CALL gpu_host_read_r(snowc, SIZE(snowc))
+    CALL gpu_host_read_r(qsfc, SIZE(qsfc))
+    CALL gpu_host_read_r(rainbl, SIZE(rainbl))
+    CALL gpu_host_read_r(dzs, SIZE(dzs))
+    CALL gpu_host_read_r(smois, SIZE(smois))
+    CALL gpu_host_read_r(tslb, SIZE(tslb))
+    CALL gpu_host_read_r(snow, SIZE(snow))
+    CALL gpu_host_read_r(canwat, SIZE(canwat))
+    CALL gpu_host_read_r(chs, SIZE(chs))
+    CALL gpu_host_read_r(chs2, SIZE(chs2))
+    CALL gpu_host_read_r(cqs2, SIZE(cqs2))
+    CALL gpu_host_read_r(sr, SIZE(sr))
+    CALL gpu_host_read_r(chklowq, SIZE(chklowq))
+    CALL gpu_host_read_r(lai, SIZE(lai))
+    CALL gpu_host_read_r(qz0, SIZE(qz0))
+    CALL gpu_host_read_r(sh2o, SIZE(sh2o))
+    CALL gpu_host_read_r(snowh, SIZE(snowh))
+    CALL gpu_host_read_r(snoalb, SIZE(snoalb))
+    CALL gpu_host_read_r(shdmin, SIZE(shdmin))
+    CALL gpu_host_read_r(shdmax, SIZE(shdmax))
+    CALL gpu_host_read_r(snotime, SIZE(snotime))
+    CALL gpu_host_read_r(acsnom, SIZE(acsnom))
+    CALL gpu_host_read_r(acsnow, SIZE(acsnow))
+    CALL gpu_host_read_r(snopcx, SIZE(snopcx))
+    CALL gpu_host_read_r(potevp, SIZE(potevp))
+    CALL gpu_host_read_r(smcrel, SIZE(smcrel))
+    CALL gpu_host_read_r(rib, SIZE(rib))
+    CALL gpu_host_read_r(noahres, SIZE(noahres))
+    CALL gpu_host_read_r(flx4_2d, SIZE(flx4_2d))
+    CALL gpu_host_read_r(fvb_2d, SIZE(fvb_2d))
+    CALL gpu_host_read_r(fbur_2d, SIZE(fbur_2d))
+    CALL gpu_host_read_r(fgsn_2d, SIZE(fgsn_2d))
+    CALL gpu_host_read_r(noahtbl, SIZE(noahtbl))
+    IF ( PRESENT(irr_chan) ) CALL gpu_host_read_r(irr_chan, SIZE(irr_chan))
+    IF ( PRESENT(rc2) ) CALL gpu_host_read_r(rc2, SIZE(rc2))
+    IF ( PRESENT(xlai2) ) CALL gpu_host_read_r(xlai2, SIZE(xlai2))
+    CALL noah_lsm_tile_cpu(dz8w, qv3d, p8w3d, t3d, tsk, hfx, qfx, lh, grdflx, qgh, swdown, &
+         glw, smstav, smstot, sfcrunoff, udrunoff, ivgtyp, isltyp, isurban, isice, vegfra, &
+         albedo, albbck, znt, z0, tmn, xland, xice, emiss, embck, snowc, qsfc, rainbl, &
+         num_soil_layers, dt, dzs, itimestep, smois, tslb, snow, canwat, chs, chs2, cqs2, &
+         sr, chklowq, lai, qz0, myj, frpcpn, sh2o, snowh, snoalb, shdmin, shdmax, snotime, &
+         acsnom, acsnow, snopcx, potevp, smcrel, xice_threshold, rdlai2d, usemonalb, rib, &
+         noahres, opt_thcnd, flx4_2d, fvb_2d, fbur_2d, fgsn_2d, has_glacial, noahtbl, ids, &
+         ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, &
+         kte, irr_chan, rc2, xlai2)
+    CALL gpu_host_wrote_r(tsk, SIZE(tsk))
+    CALL gpu_host_wrote_r(hfx, SIZE(hfx))
+    CALL gpu_host_wrote_r(qfx, SIZE(qfx))
+    CALL gpu_host_wrote_r(lh, SIZE(lh))
+    CALL gpu_host_wrote_r(grdflx, SIZE(grdflx))
+    CALL gpu_host_wrote_r(smstav, SIZE(smstav))
+    CALL gpu_host_wrote_r(smstot, SIZE(smstot))
+    CALL gpu_host_wrote_r(sfcrunoff, SIZE(sfcrunoff))
+    CALL gpu_host_wrote_r(udrunoff, SIZE(udrunoff))
+    CALL gpu_host_wrote_r(albedo, SIZE(albedo))
+    CALL gpu_host_wrote_r(albbck, SIZE(albbck))
+    CALL gpu_host_wrote_r(znt, SIZE(znt))
+    CALL gpu_host_wrote_r(z0, SIZE(z0))
+    CALL gpu_host_wrote_r(emiss, SIZE(emiss))
+    CALL gpu_host_wrote_r(snowc, SIZE(snowc))
+    CALL gpu_host_wrote_r(qsfc, SIZE(qsfc))
+    CALL gpu_host_wrote_r(smois, SIZE(smois))
+    CALL gpu_host_wrote_r(tslb, SIZE(tslb))
+    CALL gpu_host_wrote_r(snow, SIZE(snow))
+    CALL gpu_host_wrote_r(canwat, SIZE(canwat))
+    CALL gpu_host_wrote_r(chs2, SIZE(chs2))
+    CALL gpu_host_wrote_r(chklowq, SIZE(chklowq))
+    CALL gpu_host_wrote_r(lai, SIZE(lai))
+    CALL gpu_host_wrote_r(sh2o, SIZE(sh2o))
+    CALL gpu_host_wrote_r(snowh, SIZE(snowh))
+    CALL gpu_host_wrote_r(snotime, SIZE(snotime))
+    CALL gpu_host_wrote_r(acsnom, SIZE(acsnom))
+    CALL gpu_host_wrote_r(acsnow, SIZE(acsnow))
+    CALL gpu_host_wrote_r(snopcx, SIZE(snopcx))
+    CALL gpu_host_wrote_r(potevp, SIZE(potevp))
+    CALL gpu_host_wrote_r(smcrel, SIZE(smcrel))
+    CALL gpu_host_wrote_r(rib, SIZE(rib))
+    CALL gpu_host_wrote_r(noahres, SIZE(noahres))
+    CALL gpu_host_wrote_r(flx4_2d, SIZE(flx4_2d))
+    CALL gpu_host_wrote_r(fvb_2d, SIZE(fvb_2d))
+    CALL gpu_host_wrote_r(fbur_2d, SIZE(fbur_2d))
+    CALL gpu_host_wrote_r(fgsn_2d, SIZE(fgsn_2d))
+    IF ( PRESENT(rc2) ) CALL gpu_host_wrote_r(rc2, SIZE(rc2))
+    IF ( PRESENT(xlai2) ) CALL gpu_host_wrote_r(xlai2, SIZE(xlai2))
+    GO TO 9999
+  END IF
+#endif
+  CALL noah_lsm_tile_cpu(dz8w, qv3d, p8w3d, t3d, tsk, hfx, qfx, lh, grdflx, qgh, swdown, &
+       glw, smstav, smstot, sfcrunoff, udrunoff, ivgtyp, isltyp, isurban, isice, vegfra, &
+       albedo, albbck, znt, z0, tmn, xland, xice, emiss, embck, snowc, qsfc, rainbl, &
+       num_soil_layers, dt, dzs, itimestep, smois, tslb, snow, canwat, chs, chs2, cqs2, sr, &
+       chklowq, lai, qz0, myj, frpcpn, sh2o, snowh, snoalb, shdmin, shdmax, snotime, &
+       acsnom, acsnow, snopcx, potevp, smcrel, xice_threshold, rdlai2d, usemonalb, rib, &
+       noahres, opt_thcnd, flx4_2d, fvb_2d, fbur_2d, fgsn_2d, has_glacial, noahtbl, ids, &
+       ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte, &
+       irr_chan, rc2, xlai2)
+#ifdef WRF_HIP
+  IF ( gon .AND. wrf_gpu_mode == GPU_SHADOW ) THEN
+    CALL gpu_check2(kn, 'tsk', tsk, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'hfx', hfx, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'qfx', qfx, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'lh', lh, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'grdflx', grdflx, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'smstav', smstav, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'smstot', smstot, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'sfcrunoff', sfcrunoff, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'udrunoff', udrunoff, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'albedo', albedo, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'albbck', albbck, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'znt', znt, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'z0', z0, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'emiss', emiss, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'snowc', snowc, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'qsfc', qsfc, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check3(kn, 'smois', smois, ims,ime,1,num_soil_layers,jms,jme, its,ite, 1,num_soil_layers, jts,jte)
+    CALL gpu_check3(kn, 'tslb', tslb, ims,ime,1,num_soil_layers,jms,jme, its,ite, 1,num_soil_layers, jts,jte)
+    CALL gpu_check2(kn, 'snow', snow, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'canwat', canwat, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'chs2', chs2, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'chklowq', chklowq, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'lai', lai, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check3(kn, 'sh2o', sh2o, ims,ime,1,num_soil_layers,jms,jme, its,ite, 1,num_soil_layers, jts,jte)
+    CALL gpu_check2(kn, 'snowh', snowh, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'snotime', snotime, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'acsnom', acsnom, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'acsnow', acsnow, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'snopcx', snopcx, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'potevp', potevp, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check3(kn, 'smcrel', smcrel, ims,ime,1,num_soil_layers,jms,jme, its,ite, 1,num_soil_layers, jts,jte)
+    CALL gpu_check2(kn, 'rib', rib, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'noahres', noahres, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'flx4_2d', flx4_2d, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'fvb_2d', fvb_2d, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'fbur_2d', fbur_2d, ims,ime,jms,jme, its,ite, jts,jte)
+    CALL gpu_check2(kn, 'fgsn_2d', fgsn_2d, ims,ime,jms,jme, its,ite, jts,jte)
+    IF ( PRESENT(rc2) ) THEN
+      CALL gpu_check2(kn, 'rc2', rc2, ims,ime,jms,jme, its,ite, jts,jte)
+    END IF
+    IF ( PRESENT(xlai2) ) THEN
+      CALL gpu_check2(kn, 'xlai2', xlai2, ims,ime,jms,jme, its,ite, jts,jte)
+    END IF
+  END IF
+#endif
+9999 CONTINUE
+#ifdef WRF_HIP
+  CALL wrf_toc('noah_lsm_tile')
+#endif
+END SUBROUTINE noah_lsm_tile
+!=== END GPU DISPATCH noah_lsm_tile ===
+   SUBROUTINE noah_lsm_tile_cpu(DZ8W,QV3D,P8W3D,T3D,TSK,HFX,QFX,LH,GRDFLX,QGH,SWDOWN,GLW,     &
+              SMSTAV,SMSTOT,SFCRUNOFF,UDRUNOFF,IVGTYP,ISLTYP,ISURBAN,ISICE,VEGFRA,       &
+              ALBEDO,ALBBCK,ZNT,Z0,TMN,XLAND,XICE,EMISS,EMBCK,SNOWC,QSFC,RAINBL,         &
+              num_soil_layers,DT,DZS,ITIMESTEP,SMOIS,TSLB,SNOW,CANWAT,CHS,CHS2,CQS2,     &
+              SR,CHKLOWQ,LAI,QZ0,myj,frpcpn,SH2O,SNOWH,SNOALB,SHDMIN,SHDMAX,SNOTIME,     &
+              ACSNOM,ACSNOW,SNOPCX,POTEVP,SMCREL,XICE_THRESHOLD,RDLAI2D,USEMONALB,RIB,   &
+              NOAHRES,opt_thcnd,flx4_2d,fvb_2d,fbur_2d,fgsn_2d,has_glacial,              &
+              noahtbl,                                                                   &
+              ids,ide, jds,jde, kds,kde, ims,ime, jms,jme, kms,kme, its,ite, jts,jte, kts,kte, &
+              IRR_CHAN,RC2,XLAI2)
+   IMPLICIT NONE
+   INTEGER, INTENT(IN) :: ids,ide, jds,jde, kds,kde, ims,ime, jms,jme, kms,kme, its,ite, jts,jte, kts,kte
+   INTEGER, INTENT(IN) :: isurban, isice, num_soil_layers, ITIMESTEP, OPT_THCND
+   REAL,    INTENT(IN) :: DT, XICE_THRESHOLD
+   LOGICAL, INTENT(IN) :: myj, frpcpn, rdlai2d, usemonalb, has_glacial
+   REAL,    DIMENSION(1:num_soil_layers), INTENT(IN) :: DZS
+   REAL,    DIMENSION(1:NOAH_GPU_NTBL), INTENT(IN) :: noahtbl
+   REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN) :: QV3D, p8w3D, DZ8W, T3D
+   REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN) :: TMN, XLAND, XICE, VEGFRA, SHDMIN,  &
+              SHDMAX, SNOALB, SWDOWN, GLW, RAINBL, EMBCK, SR, QGH, QZ0, CHS, CQS2
+   INTEGER, DIMENSION( ims:ime, jms:jme ), INTENT(IN) :: IVGTYP, ISLTYP
+   REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(INOUT) :: ALBBCK, Z0, TSK, HFX, QFX, LH,   &
+              GRDFLX, QSFC, CHS2, SNOW, SNOWC, SNOWH, CANWAT, SMSTAV, SMSTOT, SFCRUNOFF,    &
+              UDRUNOFF, ACSNOM, ACSNOW, SNOTIME, SNOPCX, EMISS, RIB, POTEVP, ALBEDO, ZNT, LAI
+   REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(OUT) :: CHKLOWQ, NOAHRES, FLX4_2D, FVB_2D, &
+              FBUR_2D, FGSN_2D
+   REAL,    DIMENSION( ims:ime, 1:num_soil_layers, jms:jme ), INTENT(INOUT) :: SMOIS, SH2O, TSLB
+   REAL,    DIMENSION( ims:ime, 1:num_soil_layers, jms:jme ), INTENT(OUT) :: SMCREL
+   REAL, OPTIONAL, DIMENSION( ims:ime, jms:jme ), INTENT(IN)  :: IRR_CHAN
+   REAL, OPTIONAL, DIMENSION( ims:ime, jms:jme ), INTENT(OUT) :: RC2, XLAI2
+! locals (as in lsm)
+   REAL, DIMENSION(1:num_soil_layers) :: ET, SMAV, SLDPTH, STC, SMC, SWC
+   REAL :: BETA, ETP, SSOIL, EC, EDIR, ESNOW, ETT, FLX1, FLX2, FLX3, FLX4, FVB, FBUR, FGSN,  &
+           DRIP, DEW, FDOWN, RC, PC, RSMIN, XLAI, RCS, RCT, RCQ, RCSOIL, FFROZP
+   LOGICAL, PARAMETER :: LOCAL=.false.
+   LOGICAL, PARAMETER :: UA_PHYS=.false.
+   INTEGER :: I, J, ICE, NSOIL, SLOPETYP, SOILTYP, VEGTYP, NROOT, NS
+   REAL :: SHMIN, SHMAX, DQSDT2, LWDN, PRCP, Q2SAT, Q2SATI, SFCPRS, SFCTMP, SHDFAC, SNOALB1, &
+           SOLDN, TBOT, ZLVL, Q2K, ALBBRD, ALBEDOK, ETA, ETA_KINEMATIC, EMBRD, Z0K, RUNOFF1,  &
+           RUNOFF2, RUNOFF3, SHEAT, SOLNET, E2SAT, SFCTSNO, SATFLG, FDTLIW, RIBB, FDTW, EMISSI, &
+           SNCOVR, SNEQV, SNOWHK, CMC, CHK, TH2, SMCDRY, SMCMAX, SMCREF, SMCWLT, SNOMLT, SOILM, &
+           SOILW, Q1, T1, SNOTIME1, DUMMY, Z0BRD, APELM, APES, SFCTH2, PSFC, AOASIS,          &
+           IRRIGATION_CHANNEL, etpnd1_hydro, sfcheadrt_hydro, infxsrt_hydro,                 &
+           XSDA_QFX, HFX_PHY, QFX_PHY, XQNORM, HCPCT_FASDAS
+   REAL, PARAMETER :: TRESH=.95E0, A2=17.67, A3=273.15, A4=29.65, T0=273.16E0, ELWV=2.50E6,  &
+                      A23M4=A2*(A3-A4), ROW=1.E3, ELIW=XLF, ROWLIW=ROW*ELIW, CAPA=R_D/CP
+   INTEGER, PARAMETER :: fasdas = 0
+
+   IRRIGATION_CHANNEL = 0.0
+   HFX_PHY = 0.0
+   QFX_PHY = 0.0
+   XQNORM  = 0.0
+   XSDA_QFX = 0.0
+   FDTLIW=DT/ROWLIW
+   FDTW=DT/(XLV*RHOWATER)
+   SLOPETYP=1
+   NSOIL=num_soil_layers
+   DO NS=1,NSOIL
+     SLDPTH(NS)=DZS(NS)
+   ENDDO
+   JLOOP : DO J=jts,jte
+      IF(ITIMESTEP.EQ.1)THEN
+        DO I=its,ite
+          IF((XLAND(I,J)-1.5).GE.0.)THEN
+            SMSTAV(I,J)=1.0
+            SMSTOT(I,J)=1.0
+            DO NS=1,NSOIL
+              SMOIS(I,NS,J)=1.0
+              TSLB(I,NS,J)=273.16
+              SMCREL(I,NS,J)=1.0
+            ENDDO
+          ELSE
+            IF ( XICE(I,J) .GE. XICE_THRESHOLD ) THEN
+              SMSTAV(I,J)=1.0
+              SMSTOT(I,J)=1.0
+              DO NS=1,NSOIL
+                SMOIS(I,NS,J)=1.0
+                SMCREL(I,NS,J)=1.0
+              ENDDO
+            ENDIF
+          ENDIF
+        ENDDO
+      ENDIF
+      ILOOP : DO I=its,ite
+        PSFC=P8w3D(i,1,j)
+        SFCPRS=(P8W3D(I,KTS+1,j)+P8W3D(i,KTS,j))*0.5
+        Q2K=QV3D(i,1,j)/(1.0+QV3D(i,1,j))
+        SOILW=0.
+        FLX4=0.
+        FVB=0.
+        FBUR=0.
+        FGSN=0.
+        Q2SAT=QGH(I,J)/(1.0+QGH(I,J))
+        IF((myj).AND.(Q2K.GE.Q2SAT*TRESH).AND.Q2K.LT.QZ0(I,J))THEN
+          SATFLG=0.
+          CHKLOWQ(I,J)=0.
+        ELSE
+          SATFLG=1.0
+          CHKLOWQ(I,J)=1.
+        ENDIF
+        SFCTMP=T3D(i,1,j)
+        ZLVL=0.5*DZ8W(i,1,j)
+        APES=(1.E5/PSFC)**CAPA
+        APELM=(1.E5/SFCPRS)**CAPA
+        SFCTH2=SFCTMP*APELM
+        TH2=SFCTH2/APES
+        EMISSI = EMISS(I,J)
+        LWDN=GLW(I,J)*EMISSI
+        SOLDN=SWDOWN(I,J)
+        SOLNET=SOLDN*(1.-ALBEDO(I,J))
+        PRCP=RAINBL(i,j)/DT
+        IF(PRESENT(IRR_CHAN)) THEN
+         IF(IRR_CHAN(i,j).NE.0) THEN
+           IRRIGATION_CHANNEL=IRR_CHAN(i,j)/DT
+         ELSE
+           IRRIGATION_CHANNEL=0.
+         END IF
+        ENDIF
+        VEGTYP=IVGTYP(I,J)
+        SOILTYP=ISLTYP(I,J)
+        SHDFAC=VEGFRA(I,J)/100.
+        T1=TSK(I,J)
+        CHK=CHS(I,J)
+        SHMIN=SHDMIN(I,J)/100.
+        SHMAX=SHDMAX(I,J)/100.
+        SNEQV=SNOW(I,J)*0.001
+        SNOWHK=SNOWH(I,J)
+        SNCOVR=SNOWC(I,J)
+        IF(FRPCPN) THEN
+          FFROZP=SR(I,J)
+        ELSE
+          IF (SFCTMP <=  273.15) THEN
+            FFROZP = 1.0
+          ELSE
+            FFROZP = 0.0
+          ENDIF
+        ENDIF
+        IF((XLAND(I,J)-1.5).GE.0.)THEN
+          ! water point: nothing (TSK_RURAL etc. are urban-only)
+        ELSE
+          IF (XICE(I,J) >= XICE_THRESHOLD) THEN
+             ICE = 1
+          ELSE IF ( VEGTYP == ISICE ) THEN
+             ICE = -1
+          ELSE
+             ICE=0
+          ENDIF
+          DQSDT2=Q2SAT*A23M4/(SFCTMP-A4)**2
+          IF(SNOW(I,J).GT.0.0)THEN
+            SFCTSNO=SFCTMP
+            E2SAT=611.2*EXP(6174.*(1./273.15 - 1./SFCTSNO))
+            Q2SATI=0.622*E2SAT/(SFCPRS-E2SAT)
+            Q2SATI=Q2SATI/(1.0+Q2SATI)
+            IF (T1 .GT. 273.14) THEN
+              Q2SAT=Q2SAT*(1.-SNOWC(I,J)) + Q2SATI*SNOWC(I,J)
+              DQSDT2=DQSDT2*(1.-SNOWC(I,J)) + Q2SATI*6174./(SFCTSNO**2)*SNOWC(I,J)
+            ELSE
+              Q2SAT=Q2SATI
+              DQSDT2=Q2SATI*6174./(SFCTSNO**2)
+            ENDIF
+            IF(T1 .GT. 273. .AND. SNOWC(I,J) .GT. 0. .AND. SWDOWN(I,J) .GT. 10.)DQSDT2=DQSDT2*(1.-SNOWC(I,J))
+          ENDIF
+          TBOT=TMN(I,J)
+          IF(ISURBAN.EQ.1) THEN
+          IF(VEGTYP.EQ.25) SHDFAC=0.0000
+          IF(VEGTYP.EQ.26) SHDFAC=0.0000
+          IF(VEGTYP.EQ.27) SHDFAC=0.0000
+          ENDIF
+          IF(SOILTYP.EQ.14.AND.XICE(I,J).EQ.0.)THEN
+            SOILTYP=7
+          ENDIF
+          SNOALB1 = SNOALB(I,J)
+          CMC=CANWAT(I,J)/1000.
+          ALBBRD=ALBBCK(I,J)
+          Z0BRD=Z0(I,J)
+          EMBRD=EMBCK(I,J)
+          SNOTIME1 = SNOTIME(I,J)
+          RIBB=RIB(I,J)
+          DO NS=1,NSOIL
+            SMC(NS)=SMOIS(I,NS,J)
+            STC(NS)=TSLB(I,NS,J)
+            SWC(NS)=SH2O(I,NS,J)
+          ENDDO
+          if ( (SNEQV.ne.0..AND.SNOWHK.eq.0.).or.(SNOWHK.le.SNEQV) )THEN
+            SNOWHK= 5.*SNEQV
+          endif
+          ! SF_URBAN_PHYSICS == 0 branch of lsm
+          IF( IVGTYP(I,J) == ISURBAN    .or. IVGTYP(I,J) == LCZ_1 .or. IVGTYP(I,J) == LCZ_2 .or. &
+              IVGTYP(I,J) == LCZ_3      .or. IVGTYP(I,J) == LCZ_4 .or. IVGTYP(I,J) == LCZ_5 .or. &
+              IVGTYP(I,J) == LCZ_6      .or. IVGTYP(I,J) == LCZ_7 .or. IVGTYP(I,J) == LCZ_8 .or. &
+              IVGTYP(I,J) == LCZ_9      .or. IVGTYP(I,J) == LCZ_10 .or. IVGTYP(I,J) == LCZ_11 ) THEN
+            VEGTYP = ISURBAN
+          ENDIF
+          AOASIS = 1.0
+          IF (rdlai2d) THEN
+             IF (SHDFAC > 0.0 .AND. LAI(I,J) <= 0.0) LAI(I,J) = 0.01
+             xlai = lai(i,j)
+          endif
+          IF ( ICE == 1 ) THEN
+             DO NS = 1, NSOIL
+                SH2O(I,NS,J) = 1.0
+             ENDDO
+             LAI(I,J) = 0.01
+             CYCLE ILOOP
+          ELSEIF (ICE == 0) THEN
+             etpnd1_hydro = 0.
+             sfcheadrt_hydro = 0.
+             infxsrt_hydro = 0.
+             CALL SFLX (I,J,FFROZP, ISURBAN, DT,ZLVL,NSOIL,SLDPTH,       &
+                 LOCAL,                                            &
+                 LUTYPE, SLTYPE,                                   &
+                 LWDN,SOLDN,SOLNET,SFCPRS,PRCP,SFCTMP,Q2K,DUMMY,   &
+                 DUMMY,DUMMY, DUMMY,                               &
+                 TH2,Q2SAT,DQSDT2,                                 &
+                 VEGTYP,SOILTYP,SLOPETYP,SHDFAC,SHMIN,SHMAX,       &
+                 ALBBRD, SNOALB1,TBOT, Z0BRD, Z0K, EMISSI, EMBRD,  &
+                 CMC,T1,STC,SMC,SWC,SNOWHK,SNEQV,ALBEDOK,CHK,dummy,&
+                 ETA,SHEAT, ETA_KINEMATIC,FDOWN,                   &
+                 EC,EDIR,ET,ETT,ESNOW,DRIP,DEW,                    &
+                 BETA,ETP,SSOIL,                                   &
+                 FLX1,FLX2,FLX3,                                   &
+                 FLX4,FVB,FBUR,FGSN,UA_PHYS,                       &
+                 SNOMLT,SNCOVR,                                    &
+                 RUNOFF1,RUNOFF2,RUNOFF3,                          &
+                 RC,PC,RSMIN,XLAI,RCS,RCT,RCQ,RCSOIL,              &
+                 SOILW,SOILM,Q1,SMAV,                              &
+                 RDLAI2D,USEMONALB,                                &
+                 SNOTIME1,                                         &
+                 RIBB,                                             &
+                 SMCWLT,SMCDRY,SMCREF,SMCMAX,NROOT,                &
+                 sfcheadrt_hydro,                                  &
+                 INFXSRT_hydro,ETPND1_hydro                        &
+                ,OPT_THCND,AOASIS                                  &
+                ,XSDA_QFX, HFX_PHY, QFX_PHY, XQNORM, fasdas, HCPCT_FASDAS    &
+                ,IRRIGATION_CHANNEL)
+          ELSEIF (ICE == -1) THEN
+             SOILM = 0.0
+             XLAI = 0.01
+             RUNOFF2 = 0.0
+             RUNOFF3 = 0.0
+             DO NS = 1, NSOIL
+                SWC(NS) = 1.0
+                SMC(NS) = 1.0
+                SMAV(NS) = 1.0
+             ENDDO
+             CALL SFLX_GLACIAL(I,J,ISICE,FFROZP,DT,ZLVL,NSOIL,SLDPTH,   &
+                  &    LWDN,SOLNET,SFCPRS,PRCP,SFCTMP,Q2K,              &
+                  &    TH2,Q2SAT,DQSDT2,                                &
+                  &    ALBBRD, SNOALB1,TBOT, Z0BRD, Z0K, EMISSI, EMBRD, &
+                  &    T1,STC(1:NSOIL),SNOWHK,SNEQV,ALBEDOK,CHK,        &
+                  &    ETA,SHEAT,ETA_KINEMATIC,FDOWN,                   &
+                  &    ESNOW,DEW,                                       &
+                  &    ETP,SSOIL,                                       &
+                  &    FLX1,FLX2,FLX3,                                  &
+                  &    SNOMLT,SNCOVR,                                   &
+                  &    RUNOFF1,                                         &
+                  &    Q1,                                              &
+                  &    SNOTIME1,                                        &
+                  &    RIBB)
+          ENDIF
+          lai(i,j) = xlai
+          if (present(rc2) .and. present(xlai2)) then
+            rc2(I,J) = RC
+            xlai2(I,J) = XLAI
+          endif
+          CANWAT(I,J)=CMC*1000.
+          SNOW(I,J)=SNEQV*1000.
+          SNOWH(I,J)=SNOWHK
+          ALBEDO(I,J)=ALBEDOK
+          ALBBCK(I,J)=ALBBRD
+          Z0(I,J)=Z0BRD
+          EMISS(I,J) = EMISSI
+          ZNT(I,J)=Z0K
+          TSK(I,J)=T1
+          HFX(I,J)=SHEAT
+          POTEVP(I,J)=POTEVP(I,J)+ETP*FDTW
+          QFX(I,J)=ETA_KINEMATIC
+          LH(I,J)=ETA
+          GRDFLX(I,J)=SSOIL
+          SNOWC(I,J)=SNCOVR
+          CHS2(I,J)=CQS2(I,J)
+          SNOTIME(I,J) = SNOTIME1
+          QSFC(I,J)= Q1/(1.0-Q1)
+          DO NS=1,NSOIL
+           SMOIS(I,NS,J)=SMC(NS)
+           TSLB(I,NS,J)=STC(NS)
+           SH2O(I,NS,J)=SWC(NS)
+          ENDDO
+          FLX4_2D(I,J)  = FLX4
+          FVB_2D(I,J)   = FVB
+          FBUR_2D(I,J)  = FBUR
+          FGSN_2D(I,J)  = FGSN
+          noahres(i,j) = ( solnet + lwdn ) - sheat + ssoil - eta &
+               - ( emissi * STBOLT * (t1**4) ) - flx1 - flx2 - flx3
+          SMSTAV(I,J)=SOILW
+          SMSTOT(I,J)=SOILM*1000.
+          DO NS=1,NSOIL
+          SMCREL(I,NS,J)=SMAV(NS)
+          ENDDO
+          SFCRUNOFF(I,J)=SFCRUNOFF(I,J)+RUNOFF1*DT*1000.0
+          UDRUNOFF(I,J)=UDRUNOFF(I,J)+RUNOFF2*DT*1000.0
+          IF(FFROZP.GT.0.5)THEN
+            ACSNOW(I,J)=ACSNOW(I,J)+PRCP*DT
+          ENDIF
+          IF(SNOW(I,J).GT.0.)THEN
+            ACSNOM(I,J)=ACSNOM(I,J)+SNOMLT*1000.
+            SNOPCX(I,J)=SNOPCX(I,J)-SNOMLT/FDTLIW
+          ENDIF
+        ENDIF
+      ENDDO ILOOP
+   ENDDO JLOOP
+   END SUBROUTINE noah_lsm_tile_cpu
+#endif
 !------------------------------------------------------
 
 !For MPAS, the below section of the module is moved to module_physics_lsm_noahinit.F in

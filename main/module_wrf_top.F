@@ -213,6 +213,14 @@ CONTAINS
    CALL set_config_as_buffer( configbuf, configbuflen )
    CALL wrf_dm_initialize
    CALL wrf_set_dm_communicator( save_comm )
+#ifdef WRF_HIP
+   BLOCK
+     USE module_gpu_state, ONLY : wrf_gpu_init
+     INTEGER :: myproc_gpu
+     CALL wrf_get_myproc( myproc_gpu )
+     CALL wrf_gpu_init( myproc_gpu )
+   END BLOCK
+#endif
 #else
    CALL initial_config
 #endif
@@ -2113,6 +2121,12 @@ ENDIF
    CALL med_shutdown_io ( head_grid , config_flags )
    CALL       wrf_debug ( 100 , 'wrf: back from med_shutdown_io' )
 
+#ifdef WRF_HIP
+   BLOCK
+     USE module_gpu_state, ONLY : wrf_gpu_finalize
+     CALL wrf_gpu_finalize
+   END BLOCK
+#endif
    CALL       wrf_debug (   0 , 'wrf: SUCCESS COMPLETE WRF' )
 
    ! Call wrf_shutdown() (which calls MPI_FINALIZE() 

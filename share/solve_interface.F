@@ -46,11 +46,17 @@ SUBROUTINE solve_interface ( grid )
                )
    ELSE
 #endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
       CALL solve_em  ( grid , config_flags  &
 !
 # include "actual_new_args.inc"
 !
                )
+#ifdef WRF_HIP
+      CALL wrf_toc('solve_em')
+#endif
 #if ( WRFPLUS == 1 )
    END IF
 #endif

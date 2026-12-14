@@ -3061,6 +3061,13 @@
 
       ENDIF
 
+#ifdef WRF_HIP
+!-----------------------------------------------------------------------
+!  WRF-HIP: options without a GPU path (WRF_GPU_MODE=resident only)
+!-----------------------------------------------------------------------
+      CALL check_gpu_support ( count_fatal_error )
+#endif
+
 !-----------------------------------------------------------------------
 !  MUST BE AFTER ALL OF THE PHYSICS CHECKS.
 !-----------------------------------------------------------------------
@@ -3072,6 +3079,115 @@
       END IF
 
    END SUBROUTINE check_nml_consistency
+
+!=======================================================================
+
+#ifdef WRF_HIP
+   SUBROUTINE check_gpu_support ( count_fatal_error )
+
+!<DESCRIPTION>
+! WRF-HIP (GPU-resident build): with WRF_GPU_MODE=resident, stop with a clear message for
+! namelist options whose code has no HIP kernel and would silently run on the CPU through a
+! coherence fallback (host<->device copies of the touched fields at every call), which makes
+! resident runs as slow as or slower than CPU runs. The list mirrors the gpu_if conditions and
+! the hip=None fallback dispatchers in gpu/dispatch_spec.py (keep the two in sync).
+! Set WRF_GPU_ALLOW_HOST_FALLBACK=1 to downgrade these errors to warnings (e.g. to debug a
+! configuration on the GPU). Other modes (off, shadow) are not checked.
+!</DESCRIPTION>
+
+      IMPLICIT NONE
+      INTEGER, INTENT(INOUT) :: count_fatal_error
+      CHARACTER(LEN=32) :: mode, allow
+      INTEGER :: i, nbad, ln
+      LOGICAL :: warn_only
+
+      CALL GET_ENVIRONMENT_VARIABLE('WRF_GPU_MODE', mode, ln)
+      IF ( ln <= 0 ) RETURN
+      IF ( TRIM(ADJUSTL(mode)) /= 'resident' ) RETURN
+      CALL GET_ENVIRONMENT_VARIABLE('WRF_GPU_ALLOW_HOST_FALLBACK', allow, ln)
+      warn_only = ( ln > 0 .AND. TRIM(ADJUSTL(allow)) /= '0' )
+      nbad = 0
+
+      DO i = 1, model_config_rec % max_dom
+         ! ---- physics: schemes with a HIP kernel -------------------------------------
+         CALL bad( model_config_rec % mp_physics(i) /= 0 .AND. model_config_rec % mp_physics(i) /= KESSLERSCHEME &
+                   .AND. model_config_rec % mp_physics(i) /= WSM6SCHEME, i, 'mp_physics', &
+                   'GPU microphysics: 0, 1 (Kessler), 6 (WSM6)' )
+         CALL bad( model_config_rec % ra_lw_physics(i) /= 0 .AND. model_config_rec % ra_lw_physics(i) /= RRTMG_LWSCHEME, &
+                   i, 'ra_lw_physics', 'GPU longwave: 0, 4 (RRTMG)' )
+         CALL bad( model_config_rec % ra_sw_physics(i) /= 0 .AND. model_config_rec % ra_sw_physics(i) /= SWRADSCHEME &
+                   .AND. model_config_rec % ra_sw_physics(i) /= RRTMG_SWSCHEME, i, 'ra_sw_physics', &
+                   'GPU shortwave: 0, 1 (Dudhia), 4 (RRTMG)' )
+         CALL bad( model_config_rec % sf_sfclay_physics(i) /= 0 .AND. model_config_rec % sf_sfclay_physics(i) /= SFCLAYREVSCHEME, &
+                   i, 'sf_sfclay_physics', 'GPU surface layer: 0, 1 (revised MM5)' )
+         CALL bad( model_config_rec % kim_tofd(i), i, 'kim_tofd', 'sfclayrev GPU kernel requires kim_tofd = .false.' )
+         CALL bad( model_config_rec % sf_surface_physics(i) /= 0 .AND. model_config_rec % sf_surface_physics(i) /= SLABSCHEME &
+                   .AND. model_config_rec % sf_surface_physics(i) /= LSMSCHEME, i, 'sf_surface_physics', &
+                   'GPU land surface: 0, 1 (slab), 2 (Noah, num_soil_layers = 4, non-glacial points)' )
+         CALL bad( model_config_rec % sf_urban_physics(i) /= 0, i, 'sf_urban_physics', 'no urban physics on the GPU (use 0)' )
+         CALL bad( model_config_rec % bl_pbl_physics(i) /= 0 .AND. model_config_rec % bl_pbl_physics(i) /= YSUSCHEME, &
+                   i, 'bl_pbl_physics', 'GPU PBL: 0, 1 (YSU)' )
+         CALL bad( model_config_rec % cu_physics(i) /= 0, i, 'cu_physics', 'no cumulus scheme on the GPU (use 0)' )
+         CALL bad( model_config_rec % shcu_physics(i) /= 0, i, 'shcu_physics', 'no shallow cumulus on the GPU (use 0)' )
+         CALL bad( model_config_rec % gwd_opt(i) /= 0 .AND. model_config_rec % gwd_opt(i) /= 1, i, 'gwd_opt', &
+                   'GPU gravity-wave drag: 0, 1 (GWDO)' )
+         CALL bad( model_config_rec % grid_fdda(i) /= 0, i, 'grid_fdda', 'no FDDA nudging on the GPU (use 0)' )
+         CALL bad( model_config_rec % iau(i) /= 0, i, 'iau', 'no IAU on the GPU (use 0)' )
+         CALL bad( model_config_rec % tracer_opt(i) /= 0, i, 'tracer_opt', 'tracer tendencies are not coupled on the GPU' )
+         ! ---- dynamics: advection --------------------------------------------------------
+         CALL bad( model_config_rec % h_mom_adv_order(i) /= 5 .OR. model_config_rec % v_mom_adv_order(i) /= 3, &
+                   i, 'h_mom_adv_order/v_mom_adv_order', 'GPU momentum advection: 5/3 only' )
+         CALL bad( model_config_rec % h_sca_adv_order(i) /= 5 .OR. model_config_rec % v_sca_adv_order(i) /= 3, &
+                   i, 'h_sca_adv_order/v_sca_adv_order', 'GPU scalar advection: 5/3 only' )
+         CALL bad( model_config_rec % momentum_adv_opt(i) /= 1, i, 'momentum_adv_opt', 'WENO momentum advection is CPU-only (use 1)' )
+         CALL bad( model_config_rec % moist_adv_opt(i) > 1, i, 'moist_adv_opt', 'GPU: 0 or 1 (mono/WENO are CPU-only)' )
+         CALL bad( model_config_rec % scalar_adv_opt(i) > 1, i, 'scalar_adv_opt', 'GPU: 0 or 1 (mono/WENO are CPU-only)' )
+         CALL bad( model_config_rec % tracer_adv_opt(i) > 1, i, 'tracer_adv_opt', 'GPU: 0 or 1 (mono/WENO are CPU-only)' )
+         CALL bad( model_config_rec % polar(i), i, 'polar', 'polar boundaries are CPU-only (advection, w_damp)' )
+         ! ---- dynamics: diffusion --------------------------------------------------------
+         CALL bad( model_config_rec % diff_opt(i) == 2 .AND. ( model_config_rec % km_opt(i) == 2 .OR. &
+                   model_config_rec % km_opt(i) == 5 ), i, 'km_opt', &
+                   'km_opt = 2/5 (TKE equation, tke_rhs) is CPU-only; GPU: km_opt = 3 or 4' )
+         CALL bad( model_config_rec % diff_opt(i) == 2 .AND. model_config_rec % bl_pbl_physics(i) == 0, i, &
+                   'diff_opt', 'diff_opt = 2 without a PBL scheme needs vertical_diffusion_2 (CPU-only)' )
+         CALL bad( model_config_rec % diff_opt(i) == 2 .AND. model_config_rec % periodic_y(i), i, 'periodic_y', &
+                   'cal_deform_and_div GPU kernel does not support periodic_y' )
+         CALL bad( model_config_rec % diff_6th_opt(i) /= 0, i, 'diff_6th_opt', 'sixth-order diffusion is CPU-only (use 0)' )
+         CALL bad( model_config_rec % sfs_opt(i) /= 0, i, 'sfs_opt', 'NBA subgrid stress is CPU-only (use 0)' )
+         CALL bad( model_config_rec % m_opt(i) /= 0, i, 'm_opt', 'm_opt stress output is CPU-only (use 0)' )
+      END DO
+      CALL bad( model_config_rec % damp_opt == 1, 1, 'damp_opt', 'damp_opt = 1 (cal_dampkm) is CPU-only; GPU: 0, 2, 3' )
+      CALL bad( model_config_rec % zadvect_implicit /= 0, 1, 'zadvect_implicit', 'IEVA implicit advection is CPU-only (use 0)' )
+
+      IF ( nbad > 0 ) THEN
+         IF ( warn_only ) THEN
+            WRITE (wrf_err_message, '(A,I4,A)') '--- WARNING: ', nbad, ' namelist option(s) not supported on GPU '// &
+                 'will run on the CPU (WRF_GPU_ALLOW_HOST_FALLBACK set)'
+            CALL wrf_message ( TRIM( wrf_err_message ) )
+         ELSE
+            WRITE (wrf_err_message, '(A,I4,A)') '--- ERROR: ', nbad, ' namelist option(s) not supported on GPU '// &
+                 '(WRF_GPU_MODE=resident). Change them, run with WRF_GPU_MODE=off, or set '// &
+                 'WRF_GPU_ALLOW_HOST_FALLBACK=1 to run those parts on the CPU'
+            CALL wrf_message ( TRIM( wrf_err_message ) )
+            count_fatal_error = count_fatal_error + nbad
+         END IF
+      END IF
+
+   CONTAINS
+
+      SUBROUTINE bad ( cond, id, name, hint )
+         LOGICAL, INTENT(IN) :: cond
+         INTEGER, INTENT(IN) :: id
+         CHARACTER(LEN=*), INTENT(IN) :: name, hint
+         IF ( .NOT. cond ) RETURN
+         nbad = nbad + 1
+         WRITE (wrf_err_message, '(3A,I3,2A)') '--- ', MERGE('WARNING', 'ERROR  ', warn_only), &
+              ': not supported on GPU: '//TRIM(name)//' (domain ', id, '): ', TRIM(hint)
+         CALL wrf_message ( TRIM( wrf_err_message ) )
+      END SUBROUTINE bad
+
+   END SUBROUTINE check_gpu_support
+#endif
 
 !=======================================================================
 

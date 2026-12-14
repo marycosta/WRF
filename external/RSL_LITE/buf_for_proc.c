@@ -90,6 +90,11 @@ static int first = 1 ;
 
 */
 
+#ifdef WRF_HIP
+#include <stddef.h>
+extern void * wrf_gpu_rsl_alloc_c ( size_t bytes ) ;
+extern void wrf_gpu_rsl_free_c ( void * p ) ;
+#endif
 char *
 buffer_for_proc( P, size, code )
   int P ;   /* processor number */
@@ -121,8 +126,13 @@ buffer_for_proc( P, size, code )
   if ( code == RSL_FREEBUF )
   {
 /* fprintf(stderr,"buffer_for_proc freeing buffer %d\n",P) ; */
+#ifdef WRF_HIP
+    if ( buftab[0][P].buf != NULL ) wrf_gpu_rsl_free_c( buftab[0][P].buf ) ;
+    if ( buftab[1][P].buf != NULL ) wrf_gpu_rsl_free_c( buftab[1][P].buf ) ;
+#else
     if ( buftab[0][P].buf != NULL ) RSL_FREE( buftab[0][P].buf ) ;
     if ( buftab[1][P].buf != NULL ) RSL_FREE( buftab[1][P].buf ) ;
+#endif
     buftab[0][P].buf  = NULL ;    
     buftab[1][P].buf  = NULL ;    
     buftab[0][P].size = 0 ;    
@@ -138,8 +148,13 @@ fprintf(stderr,"buffer_for_proc %s %d : was %d, increasing to %d\n",
          (code == RSL_SENDBUF)?"RSL_SENDBUF":"RSL_RECVBUF",
 	 P,buftab[code][P].size, size+512) ;
 #endif
+#ifdef WRF_HIP
+      if ( buftab[code][P].buf != NULL ) wrf_gpu_rsl_free_c( buftab[code][P].buf ) ;
+      buftab[code][P].buf = (char *)wrf_gpu_rsl_alloc_c( (size_t)size+512 ) ;
+#else
       if ( buftab[code][P].buf != NULL ) RSL_FREE( buftab[code][P].buf ) ;
       buftab[code][P].buf = RSL_MALLOC(char,size+512) ;
+#endif
       buftab[code][P].size = size+512 ;
 /* show_tot_size() ; */
     }

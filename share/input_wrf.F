@@ -10,6 +10,9 @@
     USE module_date_time
     USE module_bc_time_utilities
     USE module_utility
+#ifdef WRF_HIP
+    USE module_gpu_state, ONLY : gpu_invalidate_all
+#endif
 
     IMPLICIT NONE
 #include "wrf_io_flags.h"
@@ -121,6 +124,10 @@
 
     WRITE(wrf_err_message,*)'input_wrf: begin'
     CALL wrf_debug( 300 , wrf_err_message )
+#ifdef WRF_HIP
+    ! input rewrites grid fields on the host: drop device copies (persistent ones too)
+    CALL gpu_invalidate_all()
+#endif
 
     CALL modify_io_masks ( grid%id )   ! this adjusts the I/O masks according to the users run-time specs, if any
 

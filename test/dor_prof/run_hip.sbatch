@@ -1,0 +1,1 @@
+/lustre/orion/csc571/scratch/mtcosta/WRF-hip/test/em_dorian/run_hip.sbatch

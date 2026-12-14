@@ -10005,6 +10005,416 @@
       end subroutine inatm_sw
 
       end module rrtmg_sw_rad
+#ifdef WRF_HIP
+!------------------------------------------------------------------------------
+! rrtmg_sw_gpu: HIP dispatch of rrtmg_sw (gpu/physics_rrtmg_sw.hip, kernel code generated from
+! rrtmg_sw_rad by gpu/tools/f2hip.py -- regenerate with gpu/tools/gen_rrtmg.sh). Same scheme as
+! rrtmg_lw_gpu: module tables uploaded on the first call; all arguments are driver temporaries
+! (RRTMG_SWRAD batches its sunlit columns into them):
+!  shadow:   run GPU and CPU, compare outputs, keep the CPU result;
+!  resident: run GPU only, download the outputs, forget the temporaries' mirrors.
+! The WRF-CMAQ scalar outputs of rrtmg_sw are not provided: RRTMG_SWRAD keeps its CPU path
+! when they (or the ssib outputs) are requested.
+!------------------------------------------------------------------------------
+      module rrtmg_sw_gpu
+      use, intrinsic :: iso_c_binding
+      use module_gpu_state
+      use rrtmg_sw_rad, only: rrtmg_sw
+      implicit none
+      private
+      public :: rrtmg_sw_dispatch, rrtmg_sw_gpu_upload, mcica_sw_dispatch
+      logical, save :: uploaded = .false.
+      interface
+        subroutine f2hip_sw_upload_c(id, h, nbytes) bind(C, name='f2hip_sw_upload_c')
+          import :: c_int, c_ptr, c_long
+          integer(c_int), value :: id
+          type(c_ptr), value :: h
+          integer(c_long), value :: nbytes
+        end subroutine
+      end interface
+      contains
+
+      subroutine f2hip_up_r(id, a, n)
+        integer, intent(in) :: id, n
+        real, target, intent(in) :: a(*)
+        call f2hip_sw_upload_c(int(id, c_int), c_loc(a(1)), int(n, c_long)*4_c_long)
+      end subroutine f2hip_up_r
+      subroutine f2hip_up_i(id, a, n)
+        integer, intent(in) :: id, n
+        integer, target, intent(in) :: a(*)
+        call f2hip_sw_upload_c(int(id, c_int), c_loc(a(1)), int(n, c_long)*4_c_long)
+      end subroutine f2hip_up_i
+
+      subroutine rrtmg_sw_gpu_upload
+#include "../gpu/rrtmg_sw_upload.inc"
+        if (uploaded) return
+#include "../gpu/rrtmg_sw_upload_exec.inc"
+        uploaded = .true.
+      end subroutine rrtmg_sw_gpu_upload
+
+! McICA sub-column generator (generate_stochastic_clouds_sw, kissvec, irng=0) on the GPU for
+! the batch; see mcica_lw_dispatch (module_ra_rrtmg_lw.F). Outputs are produced in the device
+! mirrors of cldfmcl...fsfcmcl for rrtmg_sw_dispatch(..., mcica_dev=.true.).
+      subroutine mcica_sw_dispatch(ncol, nlay, icld, permuteseed, play, cldfrac, ciwp, clwp, &
+                                   cswp, tauc, ssac, asmc, fsfc, hgt, decorr, cldfmcl, ciwpmcl, &
+                                   clwpmcl, cswpmcl, taucmcl, ssacmcl, asmcmcl, fsfcmcl)
+        use parrrsw, only: ngptsw, nbndsw
+        use rrsw_wvn, only: ngb
+        use mcica_subcol_gen_sw, only: generate_stochastic_clouds_sw
+        integer, intent(in) :: ncol, nlay, icld, permuteseed
+        real, intent(in), target, contiguous :: play(:,:), cldfrac(:,:), ciwp(:,:), clwp(:,:), &
+             cswp(:,:), tauc(:,:,:), ssac(:,:,:), asmc(:,:,:), fsfc(:,:,:), hgt(:,:), decorr(:)
+        real, intent(inout), target, contiguous :: cldfmcl(:,:,:), ciwpmcl(:,:,:), &
+             clwpmcl(:,:,:), cswpmcl(:,:,:), taucmcl(:,:,:), ssacmcl(:,:,:), asmcmcl(:,:,:), &
+             fsfcmcl(:,:,:)
+        interface
+          subroutine mcica_hip(ncol, nlay, nsub, nband, icld, seed, sw, play, cld, clwp, ciwp, &
+               cswp, hgt, decorr, tauc, ssac, asmc, fsfc, nmap, cld_s, clwp_s, ciwp_s, cswp_s, &
+               tauc_s, ssac_s, asmc_s, fsfc_s) bind(C, name='mcica_hip')
+            import :: c_int, c_float
+            integer(c_int) :: ncol, nlay, nsub, nband, icld, seed, sw, nmap(*)
+            real(c_float) :: play(*), cld(*), clwp(*), ciwp(*), cswp(*), hgt(*), decorr(*), &
+                 tauc(*), ssac(*), asmc(*), fsfc(*), cld_s(*), clwp_s(*), ciwp_s(*), cswp_s(*), &
+                 tauc_s(*), ssac_s(*), asmc_s(*), fsfc_s(*)
+          end subroutine
+        end interface
+        integer, save, target :: nmap(ngptsw)
+        real, allocatable :: pmid(:,:)
+        integer :: irng, nsub, nband, sw1, c0, c1
+        if (ncol < 1) return
+        if (icld < 1 .or. icld > 5) then   ! no clouds: mcica_subcol_sw returns early
+           cldfmcl = 0.; ciwpmcl = 0.; clwpmcl = 0.; cswpmcl = 0.; taucmcl = 0.
+           ssacmcl = 1.; asmcmcl = 0.; fsfcmcl = 0.
+           call gin(cldfmcl); call gin(ciwpmcl); call gin(clwpmcl); call gin(cswpmcl)
+           call gin(taucmcl); call gin(ssacmcl); call gin(asmcmcl); call gin(fsfcmcl)
+           return
+        end if
+        nsub = ngptsw; nband = nbndsw; sw1 = 1
+        nmap = ngb(1:ngptsw) - ngb(1) + 1
+        call gpu_in_i(nmap, ngptsw, 'mcica_sw_nmap')
+        call gin(play); call gin(cldfrac); call gin(ciwp); call gin(clwp); call gin(cswp)
+        call gin(tauc); call gin(ssac); call gin(asmc); call gin(fsfc); call gin(hgt)
+        call gin(decorr)
+        call gmap(cldfmcl); call gmap(ciwpmcl); call gmap(clwpmcl); call gmap(cswpmcl)
+        call gmap(taucmcl); call gmap(ssacmcl); call gmap(asmcmcl); call gmap(fsfcmcl)
+        call mcica_hip(ncol, nlay, nsub, nband, icld, permuteseed, sw1, play, cldfrac, clwp, &
+             ciwp, cswp, hgt, decorr, tauc, ssac, asmc, fsfc, nmap, cldfmcl, clwpmcl, ciwpmcl, &
+             cswpmcl, taucmcl, ssacmcl, asmcmcl, fsfcmcl)
+        if (wrf_gpu_mode == GPU_SHADOW) then
+           allocate(pmid(ncol,nlay))
+           pmid = play*1.e2
+           do c0 = 1, ncol, 64   ! chunks: the generator keeps (nsub,ncol,nlay) work arrays on the stack
+              c1 = min(c0+63, ncol); irng = 0
+              call generate_stochastic_clouds_sw(c1-c0+1, nlay, nsub, icld, irng, pmid(c0:c1,:), &
+                   cldfrac(c0:c1,:), clwp(c0:c1,:), ciwp(c0:c1,:), cswp(c0:c1,:), &
+                   tauc(:,c0:c1,:), ssac(:,c0:c1,:), asmc(:,c0:c1,:), fsfc(:,c0:c1,:), &
+                   hgt(c0:c1,:), decorr(c0:c1), cldfmcl(:,c0:c1,:), clwpmcl(:,c0:c1,:), &
+                   ciwpmcl(:,c0:c1,:), cswpmcl(:,c0:c1,:), taucmcl(:,c0:c1,:), &
+                   ssacmcl(:,c0:c1,:), asmcmcl(:,c0:c1,:), fsfcmcl(:,c0:c1,:), permuteseed)
+           end do
+           call chk3('mcica_sw', 'cldfmcl', cldfmcl); call chk3('mcica_sw', 'ciwpmcl', ciwpmcl)
+           call chk3('mcica_sw', 'clwpmcl', clwpmcl); call chk3('mcica_sw', 'cswpmcl', cswpmcl)
+           call chk3('mcica_sw', 'taucmcl', taucmcl); call chk3('mcica_sw', 'ssacmcl', ssacmcl)
+           call chk3('mcica_sw', 'asmcmcl', asmcmcl); call chk3('mcica_sw', 'fsfcmcl', fsfcmcl)
+        end if
+        call gpu_sync   ! inputs may be compiler temporaries: drop their mirrors only after the kernel
+        call fg(play); call fg(cldfrac); call fg(ciwp); call fg(clwp); call fg(cswp)
+        call fg(tauc); call fg(ssac); call fg(asmc); call fg(fsfc); call fg(hgt); call fg(decorr)
+        contains
+#include "../gpu/mcica_helpers.inc"
+      end subroutine mcica_sw_dispatch
+
+      subroutine rrtmg_sw_dispatch( &
+           ncol, nlay, icld, play, plev, tlay, tlev, tsfc, h2ovmr, o3vmr, co2vmr, &
+           ch4vmr, n2ovmr, o2vmr, asdir, asdif, aldir, aldif, coszen, adjes, dyofyr, &
+           scon, inflgsw, iceflgsw, liqflgsw, cldfmcl, taucmcl, ssacmcl, asmcmcl, &
+           fsfcmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, tauaer, &
+           ssaaer, asmaer, ecaer, swuflx, swdflx, swhr, swuflxc, swdflxc, swhrc, &
+           swuflxcln, swdflxcln, aer_opt, sibvisdir, sibvisdif, sibnirdir, sibnirdif, &
+           swdkdir, swdkdif, swdkdirc, calc_clean_atm_diag, mcica_dev)
+      logical, intent(in), optional :: mcica_dev   ! cldfmcl..cswpmcl already valid on the device
+      integer, intent(in) :: ncol, nlay, dyofyr, inflgsw, iceflgsw, liqflgsw, aer_opt, calc_clean_atm_diag
+      integer, intent(inout) :: icld
+      real, intent(in) :: adjes, scon
+      real, intent(in), target, contiguous :: &
+           tsfc(:), asdir(:), asdif(:), aldir(:), aldif(:), coszen(:)
+      real, intent(in), target, contiguous :: &
+           play(:,:), plev(:,:), tlay(:,:), tlev(:,:), h2ovmr(:,:), o3vmr(:,:), &
+           co2vmr(:,:), ch4vmr(:,:), n2ovmr(:,:), o2vmr(:,:), reicmcl(:,:), &
+           relqmcl(:,:), resnmcl(:,:)
+      real, intent(in), target, contiguous :: &
+           cldfmcl(:,:,:), taucmcl(:,:,:), ssacmcl(:,:,:), asmcmcl(:,:,:), &
+           fsfcmcl(:,:,:), ciwpmcl(:,:,:), clwpmcl(:,:,:), cswpmcl(:,:,:), &
+           tauaer(:,:,:), ssaaer(:,:,:), asmaer(:,:,:), ecaer(:,:,:)
+      real, intent(inout), target, contiguous :: &
+           swuflx(:,:), swdflx(:,:), swhr(:,:), swuflxc(:,:), swdflxc(:,:), swhrc(:,:), &
+           swuflxcln(:,:), swdflxcln(:,:), sibvisdir(:,:), sibvisdif(:,:), &
+           sibnirdir(:,:), sibnirdif(:,:), swdkdir(:,:), swdkdif(:,:), swdkdirc(:,:)
+      interface
+        subroutine rrtmg_sw_hip( &
+             c_ncol, c_nlay, c_icld, c_play, c_plev, c_tlay, c_tlev, c_tsfc, c_h2ovmr, &
+             c_o3vmr, c_co2vmr, c_ch4vmr, c_n2ovmr, c_o2vmr, c_asdir, c_asdif, c_aldir, &
+             c_aldif, c_coszen, c_adjes, c_dyofyr, c_scon, c_inflgsw, c_iceflgsw, &
+             c_liqflgsw, c_cldfmcl, c_taucmcl, c_ssacmcl, c_asmcmcl, c_fsfcmcl, &
+             c_ciwpmcl, c_clwpmcl, c_cswpmcl, c_reicmcl, c_relqmcl, c_resnmcl, &
+             c_tauaer, c_ssaaer, c_asmaer, c_ecaer, c_swuflx, c_swdflx, c_swhr, &
+             c_swuflxc, c_swdflxc, c_swhrc, c_swuflxcln, c_swdflxcln, c_aer_opt, &
+             c_sibvisdir, c_sibvisdif, c_sibnirdir, c_sibnirdif, c_swdkdir, c_swdkdif, &
+             c_swdkdirc, c_calc_clean_atm_diag, ext) bind(C, name='rrtmg_sw_hip')
+          import :: c_int, c_float
+          integer(c_int) :: c_ncol, c_nlay, c_icld, c_dyofyr, c_inflgsw, c_iceflgsw, c_liqflgsw, c_aer_opt, c_calc_clean_atm_diag, ext(*)
+          real(c_float) :: c_adjes, c_scon
+          real(c_float) :: &
+               c_play(*), c_plev(*), c_tlay(*), c_tlev(*), c_tsfc(*), c_h2ovmr(*), &
+               c_o3vmr(*), c_co2vmr(*), c_ch4vmr(*), c_n2ovmr(*), c_o2vmr(*), &
+               c_asdir(*), c_asdif(*), c_aldir(*), c_aldif(*), c_coszen(*), &
+               c_cldfmcl(*), c_taucmcl(*), c_ssacmcl(*), c_asmcmcl(*), c_fsfcmcl(*), &
+               c_ciwpmcl(*), c_clwpmcl(*), c_cswpmcl(*), c_reicmcl(*), c_relqmcl(*), &
+               c_resnmcl(*), c_tauaer(*), c_ssaaer(*), c_asmaer(*), c_ecaer(*), &
+               c_swuflx(*), c_swdflx(*), c_swhr(*), c_swuflxc(*), c_swdflxc(*), &
+               c_swhrc(*), c_swuflxcln(*), c_swdflxcln(*), c_sibvisdir(*), &
+               c_sibvisdif(*), c_sibnirdir(*), c_sibnirdif(*), c_swdkdir(*), &
+               c_swdkdif(*), c_swdkdirc(*)
+        end subroutine
+      end interface
+      integer :: ext(98), ne, icld_cpu
+      logical :: mdev
+      real :: zbb, dird, difd
+
+      if (ncol < 1) return
+      call rrtmg_sw_gpu_upload
+      ne = 0
+      call e2(play)
+      call e2(plev)
+      call e2(tlay)
+      call e2(tlev)
+      call e1(tsfc)
+      call e2(h2ovmr)
+      call e2(o3vmr)
+      call e2(co2vmr)
+      call e2(ch4vmr)
+      call e2(n2ovmr)
+      call e2(o2vmr)
+      call e1(asdir)
+      call e1(asdif)
+      call e1(aldir)
+      call e1(aldif)
+      call e1(coszen)
+      call e3(cldfmcl)
+      call e3(taucmcl)
+      call e3(ssacmcl)
+      call e3(asmcmcl)
+      call e3(fsfcmcl)
+      call e3(ciwpmcl)
+      call e3(clwpmcl)
+      call e3(cswpmcl)
+      call e2(reicmcl)
+      call e2(relqmcl)
+      call e2(resnmcl)
+      call e3(tauaer)
+      call e3(ssaaer)
+      call e3(asmaer)
+      call e3(ecaer)
+      call e2(swuflx)
+      call e2(swdflx)
+      call e2(swhr)
+      call e2(swuflxc)
+      call e2(swdflxc)
+      call e2(swhrc)
+      call e2(swuflxcln)
+      call e2(swdflxcln)
+      call e2(sibvisdir)
+      call e2(sibvisdif)
+      call e2(sibnirdir)
+      call e2(sibnirdif)
+      call e2(swdkdir)
+      call e2(swdkdif)
+      call e2(swdkdirc)
+      call gin(play)
+      call gin(plev)
+      call gin(tlay)
+      call gin(tlev)
+      call gin(tsfc)
+      call gin(h2ovmr)
+      call gin(o3vmr)
+      call gin(co2vmr)
+      call gin(ch4vmr)
+      call gin(n2ovmr)
+      call gin(o2vmr)
+      call gin(asdir)
+      call gin(asdif)
+      call gin(aldir)
+      call gin(aldif)
+      call gin(coszen)
+      mdev = .false.
+      if (present(mcica_dev)) mdev = mcica_dev
+      if (.not. mdev) then
+      call gin(cldfmcl)
+      call gin(taucmcl)
+      call gin(ssacmcl)
+      call gin(asmcmcl)
+      call gin(fsfcmcl)
+      call gin(ciwpmcl)
+      call gin(clwpmcl)
+      call gin(cswpmcl)
+      end if
+      call gin(reicmcl)
+      call gin(relqmcl)
+      call gin(resnmcl)
+      call gin(tauaer)
+      call gin(ssaaer)
+      call gin(asmaer)
+      call gin(ecaer)
+      call gin(swuflx)
+      call gin(swdflx)
+      call gin(swhr)
+      call gin(swuflxc)
+      call gin(swdflxc)
+      call gin(swhrc)
+      call gin(swuflxcln)
+      call gin(swdflxcln)
+      call gin(sibvisdir)
+      call gin(sibvisdif)
+      call gin(sibnirdir)
+      call gin(sibnirdif)
+      call gin(swdkdir)
+      call gin(swdkdif)
+      call gin(swdkdirc)
+      icld_cpu = icld
+      call rrtmg_sw_hip( &
+           ncol, nlay, icld, play, plev, tlay, tlev, tsfc, h2ovmr, o3vmr, co2vmr, &
+           ch4vmr, n2ovmr, o2vmr, asdir, asdif, aldir, aldif, coszen, adjes, dyofyr, &
+           scon, inflgsw, iceflgsw, liqflgsw, cldfmcl, taucmcl, ssacmcl, asmcmcl, &
+           fsfcmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, tauaer, &
+           ssaaer, asmaer, ecaer, swuflx, swdflx, swhr, swuflxc, swdflxc, swhrc, &
+           swuflxcln, swdflxcln, aer_opt, sibvisdir, sibvisdif, sibnirdir, sibnirdif, &
+           swdkdir, swdkdif, swdkdirc, calc_clean_atm_diag, ext)
+      if (wrf_gpu_mode == GPU_SHADOW) then
+         call rrtmg_sw( &
+              ncol, nlay, icld_cpu, play, plev, tlay, tlev, tsfc, h2ovmr, o3vmr, &
+              co2vmr, ch4vmr, n2ovmr, o2vmr, asdir, asdif, aldir, aldif, coszen, adjes, &
+              dyofyr, scon, inflgsw, iceflgsw, liqflgsw, cldfmcl, taucmcl, ssacmcl, &
+              asmcmcl, fsfcmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, &
+              tauaer, ssaaer, asmaer, ecaer, swuflx, swdflx, swhr, swuflxc, swdflxc, &
+              swhrc, swuflxcln, swdflxcln, aer_opt, sibvisdir, sibvisdif, sibnirdir, &
+              sibnirdif, swdkdir, swdkdif, swdkdirc, calc_clean_atm_diag, zbb, dird, &
+              difd)
+         icld = icld_cpu
+         call chk('swuflx', swuflx)
+         call chk('swdflx', swdflx)
+         call chk('swhr', swhr)
+         call chk('swuflxc', swuflxc)
+         call chk('swdflxc', swdflxc)
+         call chk('swhrc', swhrc)
+         call chk('sibvisdir', sibvisdir)
+         call chk('sibvisdif', sibvisdif)
+         call chk('sibnirdir', sibnirdir)
+         call chk('sibnirdif', sibnirdif)
+         call chk('swdkdir', swdkdir)
+         call chk('swdkdif', swdkdif)
+         call chk('swdkdirc', swdkdirc)
+         if (calc_clean_atm_diag > 0) then
+            call chk('swuflxcln', swuflxcln); call chk('swdflxcln', swdflxcln)
+         end if
+      else
+         call gpu_out_r(swuflx, size(swuflx))
+         call gpu_out_r(swdflx, size(swdflx))
+         call gpu_out_r(swhr, size(swhr))
+         call gpu_out_r(swuflxc, size(swuflxc))
+         call gpu_out_r(swdflxc, size(swdflxc))
+         call gpu_out_r(swhrc, size(swhrc))
+         call gpu_out_r(swuflxcln, size(swuflxcln))
+         call gpu_out_r(swdflxcln, size(swdflxcln))
+         call gpu_out_r(sibvisdir, size(sibvisdir))
+         call gpu_out_r(sibvisdif, size(sibvisdif))
+         call gpu_out_r(sibnirdir, size(sibnirdir))
+         call gpu_out_r(sibnirdif, size(sibnirdif))
+         call gpu_out_r(swdkdir, size(swdkdir))
+         call gpu_out_r(swdkdif, size(swdkdif))
+         call gpu_out_r(swdkdirc, size(swdkdirc))
+         call gpu_sync
+      end if
+      ! the temporaries die with the caller: drop their mirrors (no-op outside resident mode)
+      call fg(play)
+      call fg(plev)
+      call fg(tlay)
+      call fg(tlev)
+      call fg(tsfc)
+      call fg(h2ovmr)
+      call fg(o3vmr)
+      call fg(co2vmr)
+      call fg(ch4vmr)
+      call fg(n2ovmr)
+      call fg(o2vmr)
+      call fg(asdir)
+      call fg(asdif)
+      call fg(aldir)
+      call fg(aldif)
+      call fg(coszen)
+      call fg(cldfmcl)
+      call fg(taucmcl)
+      call fg(ssacmcl)
+      call fg(asmcmcl)
+      call fg(fsfcmcl)
+      call fg(ciwpmcl)
+      call fg(clwpmcl)
+      call fg(cswpmcl)
+      call fg(reicmcl)
+      call fg(relqmcl)
+      call fg(resnmcl)
+      call fg(tauaer)
+      call fg(ssaaer)
+      call fg(asmaer)
+      call fg(ecaer)
+      call fg(swuflx)
+      call fg(swdflx)
+      call fg(swhr)
+      call fg(swuflxc)
+      call fg(swdflxc)
+      call fg(swhrc)
+      call fg(swuflxcln)
+      call fg(swdflxcln)
+      call fg(sibvisdir)
+      call fg(sibvisdif)
+      call fg(sibnirdir)
+      call fg(sibnirdif)
+      call fg(swdkdir)
+      call fg(swdkdif)
+      call fg(swdkdirc)
+      call gpu_host_sync_all('post_rrtmg_sw')   ! args may be driver temporaries
+      contains
+        subroutine e1(a)
+          real, intent(in) :: a(:)
+          ext(ne+1) = size(a); ne = ne + 1
+        end subroutine
+        subroutine e2(a)
+          real, intent(in) :: a(:,:)
+          ext(ne+1) = size(a,1); ext(ne+2) = size(a,2); ne = ne + 2
+        end subroutine
+        subroutine e3(a)
+          real, intent(in) :: a(:,:,:)
+          ext(ne+1) = size(a,1); ext(ne+2) = size(a,2); ext(ne+3) = size(a,3); ne = ne + 3
+        end subroutine
+        subroutine gin(a)
+          real, intent(in), target, contiguous :: a(..)
+          real, pointer :: p(:)
+          call c_f_pointer(c_loc(a), p, [size(a)])
+          call gpu_in_r(p, size(a), 'rrtmg_sw_arg')
+        end subroutine
+        subroutine fg(a)
+          real, intent(in), target, contiguous :: a(..)
+          real, pointer :: p(:)
+          call c_f_pointer(c_loc(a), p, [size(a)])
+          call gpu_forget_r(p, size(a))
+        end subroutine
+        subroutine chk(nm, a)
+          character(len=*), intent(in) :: nm
+          real, intent(in), target :: a(:,:)
+          call gpu_check2('rrtmg_sw', nm, a, 1, size(a,1), 1, size(a,2), 1, ncol, 1, size(a,2))
+        end subroutine
+      end subroutine rrtmg_sw_dispatch
+      end module rrtmg_sw_gpu
+#endif
 
 !------------------------------------------------------------------
 MODULE module_ra_rrtmg_sw
@@ -10022,6 +10432,11 @@ use parrrsw, only : nbndsw, ngptsw, naerec
 use rrtmg_sw_init, only: rrtmg_sw_ini
 use rrtmg_sw_rad, only: rrtmg_sw
 use mcica_subcol_gen_sw, only: mcica_subcol_sw
+#ifdef WRF_HIP
+use rrtmg_sw_gpu, only: rrtmg_sw_dispatch, mcica_sw_dispatch
+use rrtmg_lw_gpu, only: mcica_decorr
+use module_gpu_state, only: gpu_kernel_on
+#endif
 
 use module_ra_rrtmg_lw, only : inirad, o3data, relcalc, reicalc, retab
 !                               mcica_random_numbers, randomNumberSequence, &
@@ -10523,6 +10938,19 @@ CONTAINS
 ! end WRF-CMAQ twoway coupled model block
 
     CHARACTER(LEN=256) :: message
+#ifdef WRF_HIP
+! HIP: the sunlit columns of the tile are batched into one rrtmg_sw call (rrtmg_sw_dispatch)
+    logical :: swbatch
+    integer :: ic, nbat, nl1, nl2
+    integer, allocatable :: b_i(:), b_j(:)
+    real, allocatable, dimension(:,:) :: b_play, b_tlay, b_h2o, b_o3, b_co2, b_ch4, b_n2o, b_o2, b_reic, b_relq, b_resn, b_plev, b_tlev, b_uflx, &
+         b_dflx, b_hr, b_uflxc, b_dflxc, b_hrc, b_ucln, b_dcln, b_svd, b_svf, b_snd, b_snf, b_dkdir, b_dkdif, b_dkdirc
+    real, allocatable, dimension(:) :: b_tsfc, b_asdir, b_asdif, b_aldir, b_aldif, b_cosz, b_czr
+    real, allocatable, dimension(:,:,:) :: b_cldf, b_tauc, b_ssac, b_asmc, b_fsfc, b_ciwp, b_clwp, b_cswp, b_taua, b_ssaa, b_asma, b_eca
+    ! McICA generator inputs (the generator runs on the GPU for the sunlit batch)
+    real, allocatable :: r_cldf(:,:), r_ciwp(:,:), r_clwp(:,:), r_cswp(:,:), r_hgt(:,:), r_dec(:), &
+         r_tauc(:,:,:), r_ssac(:,:,:), r_asmc(:,:,:), r_fsfc(:,:,:)
+#endif
     LOGICAL, EXTERNAL :: wrf_dm_on_monitor
 
 !------------------------------------------------------------------
@@ -10571,6 +10999,30 @@ CONTAINS
 ! Pressures are in mb
 
 ! latitude loop
+#ifdef WRF_HIP
+   ! WRF-CMAQ and ssib outputs are only produced by the CPU path
+   ! ssib outputs (swvisdir...) are filled from the batched sib* outputs; the CMAQ optics
+   ! outputs are only real in WRF-CMAQ builds (the driver always passes them)
+   swbatch = gpu_kernel_on('rrtmg_sw')
+#if ( WRF_CMAQ == 1 )
+   swbatch = swbatch .and. .not. present(sw_zbbcddir)
+#endif
+   IF (swbatch) THEN
+      nbat = (ite-its+1)*(jte-jts+1); nl1 = size(play,2); nl2 = size(plev,2)
+      allocate(b_i(nbat), b_j(nbat))
+      allocate(b_play(nbat,nl1), b_tlay(nbat,nl1), b_h2o(nbat,nl1), b_o3(nbat,nl1), b_co2(nbat,nl1), b_ch4(nbat,nl1), b_n2o(nbat,nl1), b_o2(nbat,nl1), b_reic(nbat,nl1), b_relq(nbat,nl1), b_resn(nbat,nl1), &
+         b_plev(nbat,nl2), b_tlev(nbat,nl2), &
+         b_uflx(nbat,nl2), b_dflx(nbat,nl2), b_uflxc(nbat,nl2), b_dflxc(nbat,nl2), b_ucln(nbat,nl2), b_dcln(nbat,nl2), b_svd(nbat,nl2), b_svf(nbat,nl2), b_snd(nbat,nl2), b_snf(nbat,nl2), b_dkdir(nbat,nl2), b_dkdif(nbat,nl2), b_dkdirc(nbat,nl2), &
+         b_hr(nbat,nl1), b_hrc(nbat,nl1), b_tsfc(nbat), b_asdir(nbat), b_asdif(nbat), b_aldir(nbat), b_aldif(nbat), b_cosz(nbat), b_czr(nbat), &
+         b_cldf(ngptsw,nbat,nl1), b_tauc(ngptsw,nbat,nl1), b_ssac(ngptsw,nbat,nl1), b_asmc(ngptsw,nbat,nl1), b_fsfc(ngptsw,nbat,nl1), b_ciwp(ngptsw,nbat,nl1), b_clwp(ngptsw,nbat,nl1), b_cswp(ngptsw,nbat,nl1), &
+         b_taua(nbat,nl1,nbndsw), b_ssaa(nbat,nl1,nbndsw), b_asma(nbat,nl1,nbndsw), b_eca(nbat,nl1,naerec))
+      b_uflx = 0.; b_dflx = 0.; b_hr = 0.; b_uflxc = 0.; b_dflxc = 0.; b_hrc = 0.
+      b_ucln = 0.; b_dcln = 0.; b_svd = 0.; b_svf = 0.; b_snd = 0.; b_snf = 0.; b_dkdir = 0.; b_dkdif = 0.; b_dkdirc = 0.
+      allocate(r_cldf(nbat,nl1), r_ciwp(nbat,nl1), r_clwp(nbat,nl1), r_cswp(nbat,nl1), r_hgt(nbat,nl1), r_dec(nbat), &
+         r_tauc(nbndsw,nbat,nl1), r_ssac(nbndsw,nbat,nl1), r_asmc(nbndsw,nbat,nl1), r_fsfc(nbndsw,nbat,nl1))
+      ic = 0
+   END IF
+#endif
   j_loop: do j = jts,jte
 
 ! longitude loop
@@ -11223,11 +11675,20 @@ CONTAINS
 
 ! Sub-column generator for McICA
          lat = XLAT(i,j) !retrieve scalar latitude for column calculation
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+#ifdef WRF_HIP
+         IF (.NOT. swbatch) &   ! batched: the generator runs on the GPU after the loop
+#endif
          call mcica_subcol_sw(iplon, ncol, nlay, icld, permuteseed, irng, play, &
                        cldfrac, ciwpth, clwpth, cswpth, rei, rel, res, taucld, ssacld, asmcld, fsfcld, &
                        hgt, idcor, juldat, lat, &
                        cldfmcl, ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl, &
                        taucmcl, ssacmcl, asmcmcl, fsfcmcl)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_sw_mcica')
+#endif
 
 
 !--------------------------------------------------------------------------
@@ -11461,6 +11922,38 @@ CONTAINS
 
 ! Call RRTMG shortwave radiation model
 
+#ifdef WRF_HIP
+         IF (swbatch) THEN   ! gather this sunlit column; rrtmg_sw runs once after the loop
+            ic = ic + 1; b_i(ic) = i; b_j(ic) = j; b_czr(ic) = coszrs
+            b_play(ic,:) = play(1,:)
+            b_tlay(ic,:) = tlay(1,:)
+            b_h2o(ic,:) = h2ovmr(1,:)
+            b_o3(ic,:) = o3vmr(1,:)
+            b_co2(ic,:) = co2vmr(1,:)
+            b_ch4(ic,:) = ch4vmr(1,:)
+            b_n2o(ic,:) = n2ovmr(1,:)
+            b_o2(ic,:) = o2vmr(1,:)
+            b_reic(ic,:) = rei(1,:)
+            b_relq(ic,:) = rel(1,:)
+            b_resn(ic,:) = res(1,:)
+            b_plev(ic,:) = plev(1,:)
+            b_tlev(ic,:) = tlev(1,:)
+            b_tsfc(ic) = tsfc(1); b_asdir(ic) = asdir(1); b_asdif(ic) = asdif(1)
+            b_aldir(ic) = aldir(1); b_aldif(ic) = aldif(1); b_cosz(ic) = coszen(1)
+            r_cldf(ic,:) = cldfrac(1,:); r_ciwp(ic,:) = ciwpth(1,:); r_clwp(ic,:) = clwpth(1,:)
+            r_cswp(ic,:) = cswpth(1,:); r_hgt(ic,:) = hgt(1,:); r_dec(ic) = mcica_decorr(idcor, juldat, lat)
+            r_tauc(:,ic,:) = taucld(:,1,:); r_ssac(:,ic,:) = ssacld(:,1,:)
+            r_asmc(:,ic,:) = asmcld(:,1,:); r_fsfc(:,ic,:) = fsfcld(:,1,:)
+            b_taua(ic,:,:) = tauaer(1,:,:)
+            b_ssaa(ic,:,:) = ssaaer(1,:,:)
+            b_asma(ic,:,:) = asmaer(1,:,:)
+            b_eca(ic,:,:) = ecaer(1,:,:)
+            CYCLE i_loop
+         END IF
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
          call rrtmg_sw &
             (ncol    ,nlay    ,icld    , &
              play    ,plev    ,tlay    ,tlev    ,tsfc   , &
@@ -11482,6 +11975,9 @@ CONTAINS
              ,loc_sw_dirdflux                      &  ! WRF-CMAQ twoway coupled model
              ,loc_sw_difdflux                      &  ! WRF-CMAQ twoway coupled model
                                                    )
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_sw_core')
+#endif
 
          ! WRF-CMAQ twoway coupled model
          if (present(sw_zbbcddir)) then
@@ -11599,6 +12095,114 @@ CONTAINS
 !
       end do i_loop
    end do j_loop                                           
+#ifdef WRF_HIP
+   IF (swbatch) THEN
+    IF (ic > 0) THEN
+      deallocate(b_cldf, b_tauc, b_ssac, b_asmc, b_fsfc, b_ciwp, b_clwp, b_cswp)
+      allocate(b_cldf(ngptsw,ic,nl1), b_tauc(ngptsw,ic,nl1), b_ssac(ngptsw,ic,nl1), b_asmc(ngptsw,ic,nl1), &
+         b_fsfc(ngptsw,ic,nl1), b_ciwp(ngptsw,ic,nl1), b_clwp(ngptsw,ic,nl1), b_cswp(ngptsw,ic,nl1))
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+      call mcica_sw_dispatch(ic, nlay, icld, permuteseed, b_play(1:ic,:), r_cldf(1:ic,:), r_ciwp(1:ic,:), &
+           r_clwp(1:ic,:), r_cswp(1:ic,:), r_tauc(:,1:ic,:), r_ssac(:,1:ic,:), r_asmc(:,1:ic,:), &
+           r_fsfc(:,1:ic,:), r_hgt(1:ic,:), r_dec(1:ic), b_cldf, b_ciwp, b_clwp, b_cswp, b_tauc, &
+           b_ssac, b_asmc, b_fsfc)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_sw_mcica')
+#endif
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
+      call rrtmg_sw_dispatch(ic, nlay, icld, b_play(1:ic,:), b_plev(1:ic,:), b_tlay(1:ic,:), &
+           b_tlev(1:ic,:), b_tsfc(1:ic), b_h2o(1:ic,:), b_o3(1:ic,:), b_co2(1:ic,:), b_ch4(1:ic,:), &
+           b_n2o(1:ic,:), b_o2(1:ic,:), b_asdir(1:ic), b_asdif(1:ic), b_aldir(1:ic), b_aldif(1:ic), &
+           b_cosz(1:ic), adjes, dyofyr, scon, inflgsw, iceflgsw, liqflgsw, b_cldf, &
+           b_tauc, b_ssac, b_asmc, b_fsfc, b_ciwp, &
+           b_clwp, b_cswp, b_reic(1:ic,:), b_relq(1:ic,:), b_resn(1:ic,:), &
+           b_taua(1:ic,:,:), b_ssaa(1:ic,:,:), b_asma(1:ic,:,:), b_eca(1:ic,:,:), b_uflx(1:ic,:), &
+           b_dflx(1:ic,:), b_hr(1:ic,:), b_uflxc(1:ic,:), b_dflxc(1:ic,:), b_hrc(1:ic,:), &
+           b_ucln(1:ic,:), b_dcln(1:ic,:), aer_opt, b_svd(1:ic,:), b_svf(1:ic,:), b_snd(1:ic,:), &
+           b_snf(1:ic,:), b_dkdir(1:ic,:), b_dkdif(1:ic,:), b_dkdirc(1:ic,:), calc_clean_atm_diag, &
+           mcica_dev=.true.)
+#ifdef WRF_HIP
+      CALL wrf_toc('rrtmg_sw_core')
+#endif
+    END IF
+      nbat = ic
+      do ic = 1, nbat
+         i = b_i(ic); j = b_j(ic); coszrs = b_czr(ic)
+         swuflx(1,:) = b_uflx(ic,:); swdflx(1,:) = b_dflx(ic,:); swuflxc(1,:) = b_uflxc(ic,:)
+         swdflxc(1,:) = b_dflxc(ic,:); swuflxcln(1,:) = b_ucln(ic,:); swdflxcln(1,:) = b_dcln(ic,:)
+         swhr(1,:) = b_hr(ic,:); swhrc(1,:) = b_hrc(ic,:); sibvisdir(1,:) = b_svd(ic,:)
+         sibvisdif(1,:) = b_svf(ic,:); sibnirdir(1,:) = b_snd(ic,:); sibnirdif(1,:) = b_snf(ic,:)
+         swdkdir(1,:) = b_dkdir(ic,:); swdkdif(1,:) = b_dkdif(ic,:); swdkdirc(1,:) = b_dkdirc(ic,:)
+
+         ! WRF-CMAQ twoway coupled model
+         if (present(sw_zbbcddir)) then   ! batched path: not computed (non-CMAQ build)
+            sw_zbbcddir(i,j) = 0.
+            sw_dirdflux(i,j) = 0.
+            sw_difdflux(i,j) = 0.
+         end if
+
+! Output net absorbed shortwave surface flux and shortwave cloud forcing
+! at the top of atmosphere (W/m2)
+         gsw(i,j) = swdflx(1,1) - swuflx(1,1)
+         swcf(i,j) = (swdflx(1,kte+2) - swuflx(1,kte+2)) - (swdflxc(1,kte+2) - swuflxc(1,kte+2))
+
+         if (present(swupt)) then 
+! Output up and down toa fluxes for total and clear sky
+            swupt(i,j)     = swuflx(1,kte+2)
+            swuptc(i,j)    = swuflxc(1,kte+2)
+            swdnt(i,j)     = swdflx(1,kte+2)
+            swdntc(i,j)    = swdflxc(1,kte+2)
+! Output up and down surface fluxes for total and clear sky
+            swupb(i,j)     = swuflx(1,1)
+            swupbc(i,j)    = swuflxc(1,1)
+            swdnb(i,j)     = swdflx(1,1)
+! Added by Zhenxin for 4 compenants of swdown radiation
+            swvisdir(i,j)  = sibvisdir(1,1)
+            swvisdif(i,j)  = sibvisdif(1,1)
+            swnirdir(i,j)  = sibnirdir(1,1)
+            swnirdif(i,j)  = sibnirdif(1,1)
+!  Ended, Zhenxin (2011/06/20)
+            swdnbc(i,j)    = swdflxc(1,1)
+            if(calc_clean_atm_diag .gt. 0)then
+            	swuptcln(i,j)  = swuflxcln(1,kte+2)
+            	swdntcln(i,j)  = swdflxcln(1,kte+2)
+            	swupbcln(i,j)  = swuflxcln(1,1)
+            	swdnbcln(i,j)  = swdflxcln(1,1)
+            end if
+         endif
+            swddir(i,j)    = swdkdir(1,1)          ! jararias 2013/08/10
+            swddni(i,j)    = swddir(i,j) / coszrs  ! jararias 2013/08/10
+            swddif(i,j)    = swdkdif(1,1)          ! jararias 2013/08/10
+            swdownc(i, j)  = swdflxc(1,1)          ! PAJ: clear-sky GHI
+            swddirc(i,j)   = swdkdirc(1,1)         ! PAJ: clear-sky direct normal irradiance
+            swddnic(i,j)   = swddirc(i,j) / coszrs ! PAJ: clear-sky direct normal irradiance
+
+! Output up and down layer fluxes for total and clear sky.
+! Vertical ordering is from bottom to top in units of W m-2. 
+         if ( present (swupflx) ) then
+         do k=kts,kte+2
+            swupflx(i,k,j)  = swuflx(1,k)
+            swupflxc(i,k,j) = swuflxc(1,k)
+            swdnflx(i,k,j)  = swdflx(1,k)
+            swdnflxc(i,k,j) = swdflxc(1,k)
+         enddo
+         endif
+
+! Output heating rate tendency; convert heating rate from K/d to K/s
+! Heating rate arrays are ordered vertically from bottom to top here. 
+         do k=kts,kte 
+            tten1d(k) = swhr(ncol,k)/86400.
+            rthratensw(i,k,j) = tten1d(k)/pi3d(i,k,j)
+            tten1d(k) = swhrc(ncol,k)/86400.
+            rthratenswc(i,k,j) = tten1d(k)/pi3d(i,k,j)
+         enddo
+      end do
+   END IF
+#endif
 
 
 !-------------------------------------------------------------------

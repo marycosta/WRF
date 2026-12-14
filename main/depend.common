@@ -625,6 +625,7 @@ module_madwrf.o: \
 
 
 module_bl_ysu.o: \
+	../frame/module_gpu_state.o \
 	ccpp_kind_types.o \
 	physics_mmm/bl_ysu.o
 
@@ -2322,6 +2323,7 @@ module_sf_pxlsm.o: \
 
 
 module_sf_sfclayrev.o: \
+	../frame/module_gpu_state.o \
 	ccpp_kind_types.o \
 	physics_mmm/sf_sfclayrev.o
 
@@ -2364,6 +2366,7 @@ module_ra_rrtmg_lwk.o: \
 
 
 module_physics_addtendc.o: \
+	../frame/module_gpu_state.o \
 	module_cu_kf.o \
 	module_cu_kfeta.o \
 	$(PHYS_CU) \
@@ -2496,6 +2499,15 @@ module_physics_init.o: \
         noahmp/drivers/wrf/NoahmpWRFinitMod.o \
         noahmp/drivers/wrf/NoahmpIOVarType.o
 
+
+module_ra_sw.o: \
+	../frame/module_gpu_state.o 
+
+module_sf_slab.o: \
+	../frame/module_gpu_state.o 
+
+module_mp_kessler.o: \
+	../frame/module_gpu_state.o 
 
 module_microphysics_driver.o: \
 	../frame/module_domain.o \
@@ -2948,7 +2960,8 @@ module_mp_wsm6.o: \
 	ccpp_kind_types.o \
 	physics_mmm/mp_wsm6_effectRad.o \
 	physics_mmm/mp_radar.o \
-	physics_mmm/mp_wsm6.o
+	physics_mmm/mp_wsm6.o \
+	../frame/module_gpu_state.o
 
 module_mp_wdm6.o: \
 	../share/module_model_constants.o \
@@ -3085,6 +3098,7 @@ module_date_time.o: \
 
 
 module_bc.o: \
+	../frame/module_gpu_state.o \
 	../frame/module_configure.o \
 	../frame/module_state_description.o \
 	../frame/module_wrf_error.o \
@@ -3883,6 +3897,7 @@ wrf_SST_ESMF.o: \
 
 
 module_wrf_top.o: \
+	../frame/module_gpu_state.o \
 	../share/module_check_a_mundo.o \
 	../share/module_date_time.o \
 	../share/module_io_domain.o \
@@ -4077,6 +4092,7 @@ interp_domain_em.o: \
 
 
 module_advect_em.o: \
+	../frame/module_gpu_state.o \
 	../share/module_bc.o \
 	../share/module_model_constants.o \
 	../frame/module_wrf_error.o 
@@ -4096,6 +4112,7 @@ module_avgflx_em.o: \
 
 
 module_bc_em.o: \
+	../frame/module_gpu_state.o \
 	../share/module_bc.o \
 	../frame/module_configure.o \
 	../share/module_model_constants.o \
@@ -4103,6 +4120,7 @@ module_bc_em.o: \
 
 
 module_big_step_utilities_em.o: \
+	../frame/module_gpu_state.o \
 	../frame/module_configure.o \
 	../share/module_llxy.o \
 	../share/module_model_constants.o \
@@ -4110,16 +4128,19 @@ module_big_step_utilities_em.o: \
 
 
 module_damping_em.o: \
+	../frame/module_gpu_state.o \
 	../frame/module_wrf_error.o 
 
 
 module_diffusion_em.o: \
+	../frame/module_gpu_state.o \
 	../share/module_bc.o \
 	module_big_step_utilities_em.o \
 	../share/module_model_constants.o 
 
 
 module_em.o: \
+	../frame/module_gpu_state.o \
 	module_advect_em.o \
 	module_big_step_utilities_em.o \
 	../frame/module_configure.o \
@@ -4171,6 +4192,7 @@ module_force_scm.o: \
 
 
 module_ieva_em.o: \
+	../frame/module_gpu_state.o \
 	../share/module_bc.o \
 	../share/module_model_constants.o \
 	../frame/module_wrf_error.o 
@@ -4278,6 +4300,7 @@ module_sfs_nba.o: \
 
 
 module_small_step_em.o: \
+	../frame/module_gpu_state.o \
 	../frame/module_configure.o \
 	../share/module_model_constants.o 
 
@@ -4315,6 +4338,7 @@ shift_domain_em.o: \
 
 
 solve_em.o: \
+	../frame/module_gpu_state.o \
 	module_after_all_rk_steps.o \
 	module_avgflx_em.o \
 	../share/module_bc.o \

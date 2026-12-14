@@ -400,6 +400,9 @@ CONTAINS
    USE module_sf_pxlsm
    USE module_sf_temfsfclay
    USE module_sf_sfclayrev
+#ifdef WRF_HIP
+   USE module_gpu_state, ONLY : gpu_persist_r, gpu_drop_r
+#endif
    USE module_sf_noah_seaice_drv
 #if ( EM_CORE==1)
    USE module_sf_mynnsfc_driver
@@ -1299,7 +1302,7 @@ CONTAINS
 !
    INTEGER :: i,J,K,NK,jj,ij
    INTEGER :: gfdl_ntsflg
-   LOGICAL :: radiation, myj, myjpbl, frpcpn, isisfc
+   LOGICAL :: radiation, myj, myjpbl, frpcpn, isisfc, uv_glue
    LOGICAL, INTENT(in), OPTIONAL :: rdlai2d
    LOGICAL, INTENT(in), OPTIONAL :: usemonalb
    REAL    :: total_depth,mid_point_depth
@@ -2039,6 +2042,22 @@ CONTAINS
 ! SAVE OLD VALUES
 
 
+     ! sfclayrev: PSFC and wind copy run in sfc_uv_prep (HIP kernel in resident mode)
+     ! (u_phytmp/v_phytmp then stay device-only until the end of the surface-layer schemes;
+     ! the obs-nudging ratios uratx/vratx/tratx are not computed: sfc_uv_prep_ok = no obs nudging)
+     uv_glue = sf_sfclay_physics .EQ. SFCLAYREVSCHEME .AND. sf_surface_physics .NE. SSIBSCHEME &
+               .AND. sfc_uv_prep_ok
+     IF (uv_glue) THEN
+       DO ij = 1 , num_tiles
+         CALL sfc_uv_prep(u_phy, v_phy, p8w, uoce, voce, u_phytmp, v_phytmp, psfc, u_frame, &
+              v_frame, ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme,           &
+              i_start(ij), i_end(ij), j_start(ij), j_end(ij), kts, kte)
+       ENDDO
+#ifdef WRF_HIP
+       CALL gpu_persist_r(u_phytmp, SIZE(u_phytmp), 2) ; CALL gpu_persist_r(v_phytmp, SIZE(v_phytmp), 2)
+#endif
+     ENDIF
+     IF (.NOT. uv_glue) THEN
      !$OMP PARALLEL DO   &
      !$OMP PRIVATE ( ij, i, j, k )
      DO ij = 1 , num_tiles
@@ -2058,6 +2077,7 @@ CONTAINS
        ENDDO
      ENDDO
      !$OMP END PARALLEL DO
+     ENDIF
 
      !$OMP PARALLEL DO   &
      !$OMP PRIVATE ( ij, i, j, k )
@@ -2555,7 +2575,7 @@ CONTAINS
      END SELECT sfclay_select
 
 !  Compute uratx, vratx, tratx for obs nudging
-     IF(PRESENT(uratx) .and. PRESENT(vratx) .and. PRESENT(tratx))THEN
+     IF(PRESENT(uratx) .and. PRESENT(vratx) .and. PRESENT(tratx) .and. .NOT. uv_glue)THEN
         DO J=j_start(ij),j_end(ij)
         DO I=i_start(ij),i_end(ij)
            IF(ABS(U10(I,J)) .GT. 1.E-10) THEN
@@ -2618,6 +2638,11 @@ CONTAINS
 
      ENDDO
      !$OMP END PARALLEL DO
+#ifdef WRF_HIP
+     IF (uv_glue) THEN   ! dying automatics: discard the device-only copies
+       CALL gpu_drop_r(u_phytmp, SIZE(u_phytmp)) ; CALL gpu_drop_r(v_phytmp, SIZE(v_phytmp))
+     ENDIF
+#endif
 
      IF (ISFFLX.EQ.0 ) GOTO 430
      !$OMP PARALLEL DO   &

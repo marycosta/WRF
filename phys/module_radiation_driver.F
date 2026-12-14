@@ -2045,6 +2045,9 @@ CONTAINS
                               its, ite, jts, jte, kts, kte     )
              ENDIF
 
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
              CALL RRTMG_LWRAD(                                      &
                   RTHRATENLW=RTHRATEN,                              &
                   RTHRATENLWC=RTHRATENLWC,                          &
@@ -2098,6 +2101,9 @@ CONTAINS
                   LWUPFLX=LWUPFLX,LWUPFLXC=LWUPFLXC,                &
                   LWDNFLX=LWDNFLX,LWDNFLXC=LWDNFLXC,                &
                   mp_physics=mp_physics                             )
+#ifdef WRF_HIP
+      CALL wrf_toc('ra_rrtmg_lw_total')
+#endif
 
 
 #if( BUILD_RRTMK == 1)
@@ -2571,6 +2577,9 @@ CONTAINS
                 proceed_cmaq_sw = .false.
              end if
 
+#ifdef WRF_HIP
+      CALL wrf_tic()
+#endif
              CALL RRTMG_SWRAD(                                         &
                      RTHRATENSW=RTHRATENSW,                            &
                      RTHRATENSWC=RTHRATENSWC,                          &
@@ -2676,6 +2685,9 @@ CONTAINS
                      sw_dirdflux=sw_dirdflux,                           & ! WRF-CMAQ coupled model
                      sw_difdflux=sw_difdflux                            & ! WRF-CMAQ coupled model
                                                                         )
+#ifdef WRF_HIP
+      CALL wrf_toc('ra_rrtmg_sw_total')
+#endif
 
              ! = WRF-CMAQ twoway coupled model
              if (proceed_cmaq_sw) then
